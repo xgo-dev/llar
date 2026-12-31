@@ -2,277 +2,20 @@ package build
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
-	"time"
 
+	"github.com/goplus/llar/internal/metainfo"
 	"github.com/goplus/llar/mod/module"
-	"github.com/goplus/llar/x/build/cache"
-	"github.com/goplus/llar/x/formula/repo"
 	"github.com/goplus/llar/x/modules"
 	classfile "github.com/goplus/llar/x/runtime/formula"
 	"github.com/goplus/llar/x/vcs"
 )
-
-// mod creates a Module with the given path, version, and direct deps.
-func mod(path, version string, deps ...*modules.Module) *modules.Module {
-	return &modules.Module{
-		Path:    path,
-		Version: version,
-		Deps:    deps,
-	}
-}
-
-// paths returns the "Path@Version" strings for []*modules.Module.
-func paths(mods []*modules.Module) string {
-	var s []string
-	for _, m := range mods {
-		s = append(s, fmt.Sprintf("%s@%s", m.Path, m.Version))
-	}
-	return strings.Join(s, " ")
-}
-
-// versions returns the "Path@Version" strings for []module.Version.
-func versions(vers []module.Version) string {
-	var s []string
-	for _, v := range vers {
-		s = append(s, fmt.Sprintf("%s@%s", v.Path, v.Version))
-	}
-	return strings.Join(s, " ")
-}
-
-func TestConstructBuildList(t *testing.T) {
-	b := &Builder{}
-
-	t.Run("single module", func(t *testing.T) {
-		A := mod("A", "1.0.0")
-		got := b.constructBuildList([]*modules.Module{A})
-		if want := "A@1.0.0"; paths(got) != want {
-			t.Errorf("got %q, want %q", paths(got), want)
-		}
-	})
-
-	t.Run("linear chain", func(t *testing.T) {
-		// A -> B -> C
-		C := mod("C", "1.0.0")
-		B := mod("B", "1.0.0", C)
-		A := mod("A", "1.0.0", B, C) // main has all deps
-		got := b.constructBuildList([]*modules.Module{A, B, C})
-		if want := "C@1.0.0 B@1.0.0 A@1.0.0"; paths(got) != want {
-			t.Errorf("got %q, want %q", paths(got), want)
-		}
-	})
-
-	t.Run("diamond", func(t *testing.T) {
-		// A -> B -> C, A -> D -> C
-		C := mod("C", "1.2.0")
-		B := mod("B", "1.2.0", C)
-		D := mod("D", "1.0.0", C)
-		A := mod("A", "1.0.0", B, C, D) // main has all deps
-		got := b.constructBuildList([]*modules.Module{A, B, C, D})
-		// C first (leaf), then B, then D, then A (root)
-		if want := "C@1.2.0 B@1.2.0 D@1.0.0 A@1.0.0"; paths(got) != want {
-			t.Errorf("got %q, want %q", paths(got), want)
-		}
-	})
-
-	t.Run("deep chain", func(t *testing.T) {
-		// A -> B -> C -> D -> E
-		E := mod("E", "1.0.0")
-		D := mod("D", "1.0.0", E)
-		C := mod("C", "1.0.0", D)
-		B := mod("B", "1.0.0", C)
-		A := mod("A", "1.0.0", B, C, D, E)
-		got := b.constructBuildList([]*modules.Module{A, B, C, D, E})
-		if want := "E@1.0.0 D@1.0.0 C@1.0.0 B@1.0.0 A@1.0.0"; paths(got) != want {
-			t.Errorf("got %q, want %q", paths(got), want)
-		}
-	})
-
-	t.Run("empty", func(t *testing.T) {
-		got := b.constructBuildList(nil)
-		if len(got) != 0 {
-			t.Errorf("got %d modules, want 0", len(got))
-		}
-	})
-}
-
-func TestResolveModTransitiveDeps(t *testing.T) {
-	b := &Builder{}
-
-	t.Run("case1: simple", func(t *testing.T) {
-		// C -> D
-		D := mod("D", "1.0.0")
-		C := mod("C", "1.2.0", D)
-		B := mod("B", "1.2.0")
-		A := mod("A", "1.0.0", B, C, D)
-		targets := []*modules.Module{A, B, C, D}
-
-		got := b.resolveModTransitiveDeps(targets, C)
-		if want := "D@1.0.0"; versions(got) != want {
-			t.Errorf("got %q, want %q", versions(got), want)
-		}
-	})
-
-	t.Run("case2: diamond", func(t *testing.T) {
-		// A -> B -> C, A -> D -> C  (MVS selects C@2.0.0)
-		C := mod("C", "2.0.0")
-		B := mod("B", "1.2.0", C)
-		D := mod("D", "1.0.0", C)
-		A := mod("A", "1.0.0", B, C, D)
-		targets := []*modules.Module{A, B, C, D}
-
-		got := b.resolveModTransitiveDeps(targets, B)
-		if want := "C@2.0.0"; versions(got) != want {
-			t.Errorf("got %q, want %q", versions(got), want)
-		}
-	})
-
-	t.Run("case3: diamond with transitive dep", func(t *testing.T) {
-		// A -> B -> C, A -> D -> C -> E  (MVS selects C@2.0.0)
-		E := mod("E", "1.0.0")
-		C := mod("C", "2.0.0", E)
-		B := mod("B", "1.2.0", C)
-		D := mod("D", "1.0.0", C)
-		A := mod("A", "1.0.0", B, C, D, E)
-		targets := []*modules.Module{A, B, C, D, E}
-
-		got := b.resolveModTransitiveDeps(targets, B)
-		if want := "E@1.0.0 C@2.0.0"; versions(got) != want {
-			t.Errorf("got %q, want %q", versions(got), want)
-		}
-	})
-
-	t.Run("case4: multiple direct deps", func(t *testing.T) {
-		// B -> C, B -> D  (C and D are independent leaves)
-		C := mod("C", "1.1.0")
-		D := mod("D", "1.0.0")
-		B := mod("B", "1.2.0", C, D)
-		A := mod("A", "1.0.0", B, C, D)
-		targets := []*modules.Module{A, B, C, D}
-
-		got := b.resolveModTransitiveDeps(targets, B)
-		if want := "C@1.1.0 D@1.0.0"; versions(got) != want {
-			t.Errorf("got %q, want %q", versions(got), want)
-		}
-	})
-
-	t.Run("case5: dep ordering by topology", func(t *testing.T) {
-		// B -> C -> D, B -> D
-		D := mod("D", "1.2.0")
-		C := mod("C", "1.1.0", D)
-		B := mod("B", "1.2.0", C, D)
-		A := mod("A", "1.0.0", B, C, D)
-		targets := []*modules.Module{A, B, C, D}
-
-		got := b.resolveModTransitiveDeps(targets, B)
-		// D before C because C depends on D
-		if want := "D@1.2.0 C@1.1.0"; versions(got) != want {
-			t.Errorf("got %q, want %q", versions(got), want)
-		}
-	})
-
-	t.Run("leaf module has no deps", func(t *testing.T) {
-		D := mod("D", "1.0.0")
-		A := mod("A", "1.0.0", D)
-		targets := []*modules.Module{A, D}
-
-		got := b.resolveModTransitiveDeps(targets, D)
-		if len(got) != 0 {
-			t.Errorf("got %q, want empty", versions(got))
-		}
-	})
-
-	t.Run("deep transitive chain", func(t *testing.T) {
-		// A -> B -> C -> D -> E
-		E := mod("E", "1.0.0")
-		D := mod("D", "1.0.0", E)
-		C := mod("C", "1.0.0", D)
-		B := mod("B", "1.0.0", C)
-		A := mod("A", "1.0.0", B, C, D, E)
-		targets := []*modules.Module{A, B, C, D, E}
-
-		got := b.resolveModTransitiveDeps(targets, B)
-		if want := "E@1.0.0 D@1.0.0 C@1.0.0"; versions(got) != want {
-			t.Errorf("got %q, want %q", versions(got), want)
-		}
-	})
-
-	t.Run("shared transitive dep", func(t *testing.T) {
-		// A -> B -> D, A -> C -> D
-		D := mod("D", "2.0.0")
-		B := mod("B", "1.0.0", D)
-		C := mod("C", "1.0.0", D)
-		A := mod("A", "1.0.0", B, C, D)
-		targets := []*modules.Module{A, B, C, D}
-
-		// resolve for A: B and C both need D
-		got := b.resolveModTransitiveDeps(targets, A)
-		// D first (shared leaf), then B, then C
-		if want := "D@2.0.0 B@1.0.0 C@1.0.0"; versions(got) != want {
-			t.Errorf("got %q, want %q", versions(got), want)
-		}
-	})
-
-	t.Run("w-shaped cross dependencies", func(t *testing.T) {
-		// B -> C -> F, B -> C -> G
-		// B -> D -> F, B -> D -> G
-		F := mod("F", "1.0.0")
-		G := mod("G", "1.0.0")
-		C := mod("C", "1.0.0", F, G)
-		D := mod("D", "1.0.0", F, G)
-		B := mod("B", "1.0.0", C, D)
-		A := mod("A", "1.0.0", B, C, D, F, G)
-		targets := []*modules.Module{A, B, C, D, F, G}
-
-		got := b.resolveModTransitiveDeps(targets, B)
-		// F and G are leaves, then C and D (both depend on F,G), order follows DFS
-		if want := "F@1.0.0 G@1.0.0 C@1.0.0 D@1.0.0"; versions(got) != want {
-			t.Errorf("got %q, want %q", versions(got), want)
-		}
-	})
-
-	t.Run("circular dependency", func(t *testing.T) {
-		// B -> C -> D -> B (cycle)
-		// visited breaks the cycle at B
-		D := mod("D", "1.0.0")
-		C := mod("C", "1.0.0", D)
-		B := mod("B", "1.0.0", C)
-		D.Deps = []*modules.Module{B} // close the cycle: D -> B
-		A := mod("A", "1.0.0", B, C, D)
-		targets := []*modules.Module{A, B, C, D}
-
-		got := b.resolveModTransitiveDeps(targets, B)
-		// B is excluded (mod itself), D -> B is a back-edge (B already visited)
-		// so: visit(C) -> visit(D) -> visit(B) no-op -> append D -> append C
-		if want := "D@1.0.0 C@1.0.0"; versions(got) != want {
-			t.Errorf("got %q, want %q", versions(got), want)
-		}
-	})
-
-	t.Run("wide fan-out", func(t *testing.T) {
-		// B -> C, B -> D, B -> E  (all leaves, no inter-deps)
-		C := mod("C", "1.0.0")
-		D := mod("D", "1.0.0")
-		E := mod("E", "1.0.0")
-		B := mod("B", "1.0.0", C, D, E)
-		A := mod("A", "1.0.0", B, C, D, E)
-		targets := []*modules.Module{A, B, C, D, E}
-
-		got := b.resolveModTransitiveDeps(targets, B)
-		if want := "C@1.0.0 D@1.0.0 E@1.0.0"; versions(got) != want {
-			t.Errorf("got %q, want %q", versions(got), want)
-		}
-	})
-}
 
 // testFormulaDir and testSourceDir are resolved once at init to avoid
 // issues with os.Chdir in Build() changing the working directory.
@@ -290,219 +33,77 @@ func init() {
 // Test helpers for Build() tests
 // ---------------------------------------------------------------------------
 
-// setupTestStore copies testdata/formulas to a temp dir and returns a Store.
-// The mock VCS Sync is a no-op since data is already in place.
-func setupTestStore(t *testing.T) repo.Store {
+// Each test gets its own formula tree. The builder receives only loaded modules.
+func setupModuleFS(t *testing.T) func(context.Context, string) (fs.FS, error) {
 	t.Helper()
-	storeDir := t.TempDir()
-	if err := os.CopyFS(storeDir, os.DirFS(testFormulaDir)); err != nil {
+	dir := t.TempDir()
+	if err := os.CopyFS(dir, os.DirFS(testFormulaDir)); err != nil {
 		t.Fatalf("failed to copy testdata: %v", err)
 	}
-	return repo.New(storeDir, newMockRepo(storeDir))
+	root := os.DirFS(dir)
+	return func(_ context.Context, path string) (fs.FS, error) {
+		return fs.Sub(root, path)
+	}
 }
 
 func matrixForTest(arch, os string) classfile.Matrix {
 	return classfile.Matrix{Require: map[string][]string{"arch": {arch}, "os": {os}}}
 }
 
-// setupBuilder creates a Builder wired with a test Store and mock source repos.
-func setupBuilder(t *testing.T, store repo.Store, matrix classfile.Matrix) *Builder {
+// setupBuilder uses an isolated workspace and mock source repositories.
+func setupBuilder(t *testing.T, matrix classfile.Matrix) *Builder {
 	t.Helper()
-	workspaceDir := t.TempDir()
-	return &Builder{
-		store:        store,
-		targetMatrix: matrix,
-		workspaceDir: workspaceDir,
-		cache:        &localCache{workspaceDir: workspaceDir},
-		newRepo: func(repoPath string) (vcs.Repo, error) {
-			modPath := strings.TrimPrefix(repoPath, "github.com/")
-			return newMockRepo(filepath.Join(testSourceDir, modPath)), nil
-		},
+	b, err := NewBuilder(Options{TargetMatrix: matrix, WorkspaceDir: t.TempDir()})
+	if err != nil {
+		t.Fatal(err)
 	}
+	b.newRepo = func(repoPath string) (vcs.Repo, error) {
+		modPath := strings.TrimPrefix(repoPath, "github.com/")
+		return newMockRepo(filepath.Join(testSourceDir, modPath)), nil
+	}
+	return b
 }
 
-// loadAndBuild loads modules via modules.Load then builds them.
-func loadAndBuild(t *testing.T, b *Builder, store repo.Store, main module.Version) ([]Result, []*modules.Module) {
+func buildModules(ctx context.Context, b *Builder, mods []*modules.Module, runTest bool) ([]Result, error) {
+	var results []Result
+	err := modules.Visit(mods, func(m *modules.Module) error {
+		result, err := b.Build(ctx, Module{
+			Mod:      module.Version{Path: m.Path, Version: m.Version},
+			RepoPath: m.RepoPath,
+			FS:       m.FS,
+			Deps:     modules.Deps(m, mods),
+			RunTest:  runTest && m == mods[0],
+		})
+		if err != nil {
+			return err
+		}
+		results = append(results, result)
+		return nil
+	})
+	return results, err
+}
+
+func loadAndBuild(t *testing.T, b *Builder, moduleFS func(context.Context, string) (fs.FS, error), main module.Version, runTest bool) []Result {
 	t.Helper()
 	ctx := context.Background()
-	mods, err := modules.Load(ctx, main, modules.Options{FormulaStore: store})
+	mods, err := modules.Load(ctx, main, modules.Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("modules.Load(%s) failed: %v", main.Path, err)
 	}
-	results, err := b.Build(ctx, mods)
+	results, err := buildModules(ctx, b, mods, runTest)
 	if err != nil {
 		t.Fatalf("Build(%s) failed: %v", main.Path, err)
 	}
-	return results, mods
+	return results
 }
 
-// findResult returns the Result for a given module path.
-// Results are in constructBuildList order, so we match via build order.
-func findResult(results []Result, b *Builder, mods []*modules.Module, path string) (Result, bool) {
-	buildOrder := b.constructBuildList(mods)
-	for i, m := range buildOrder {
-		if m.Path == path && i < len(results) {
-			return results[i], true
+func findResult(results []Result, path string) (Result, bool) {
+	for _, result := range results {
+		if result.Module.Path == path {
+			return result, true
 		}
 	}
 	return Result{}, false
-}
-
-type cachePut struct {
-	key    cache.Key
-	output fs.FS
-	entry  cache.Entry
-}
-
-type recordingCache struct {
-	hits map[module.Version]cache.Entry
-	puts []cachePut
-}
-
-func (c *recordingCache) Get(ctx context.Context, key cache.Key) (cache.Entry, bool, error) {
-	if c.hits == nil {
-		return cache.Entry{}, false, nil
-	}
-	entry, ok := c.hits[key.Module]
-	return entry, ok, nil
-}
-
-func (c *recordingCache) Put(ctx context.Context, key cache.Key, output fs.FS, entry cache.Entry) (cache.Entry, error) {
-	c.puts = append(c.puts, cachePut{
-		key:    key,
-		output: output,
-		entry:  entry,
-	})
-	return entry, nil
-}
-
-type graphLockStore struct {
-	held     map[string]bool
-	events   []string
-	failPath string
-	failErr  error
-}
-
-func (s *graphLockStore) ModuleFS(context.Context, string) (fs.FS, error) {
-	return nil, errors.New("unexpected ModuleFS")
-}
-
-func (s *graphLockStore) LockModule(path string) (func(), error) {
-	s.events = append(s.events, "lock "+path)
-	if path == s.failPath {
-		return nil, s.failErr
-	}
-	if s.held == nil {
-		s.held = make(map[string]bool)
-	}
-	if s.held[path] {
-		return nil, fmt.Errorf("module %s is already locked", path)
-	}
-	s.held[path] = true
-	return func() {
-		delete(s.held, path)
-		s.events = append(s.events, "unlock "+path)
-	}, nil
-}
-
-type graphLockCache struct {
-	store *graphLockStore
-	paths []string
-	gets  int
-}
-
-func (c *graphLockCache) Get(_ context.Context, _ cache.Key) (cache.Entry, bool, error) {
-	for _, path := range c.paths {
-		if !c.store.held[path] {
-			return cache.Entry{}, false, fmt.Errorf("module %s is not locked", path)
-		}
-	}
-	c.gets++
-	return cache.Entry{Metadata: "cached"}, true, nil
-}
-
-func (*graphLockCache) Put(context.Context, cache.Key, fs.FS, cache.Entry) (cache.Entry, error) {
-	return cache.Entry{}, errors.New("unexpected cache Put")
-}
-
-type oppositeGraphLocks struct {
-	mu           sync.Mutex
-	locks        map[string]chan struct{}
-	attempts     [2]string
-	attempted    chan struct{}
-	acquired     int
-	bothAcquired chan struct{}
-}
-
-func newOppositeGraphLocks() *oppositeGraphLocks {
-	return &oppositeGraphLocks{
-		locks:        make(map[string]chan struct{}),
-		attempted:    make(chan struct{}),
-		bothAcquired: make(chan struct{}),
-	}
-}
-
-func (l *oppositeGraphLocks) lock(path string) chan struct{} {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	lock := l.locks[path]
-	if lock == nil {
-		lock = make(chan struct{}, 1)
-		lock <- struct{}{}
-		l.locks[path] = lock
-	}
-	return lock
-}
-
-func (l *oppositeGraphLocks) recordAttempt(id int, path string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.attempts[id] = path
-	if l.attempts[0] != "" && l.attempts[1] != "" {
-		close(l.attempted)
-	}
-}
-
-func (l *oppositeGraphLocks) attemptsDiffer() bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	return l.attempts[0] != l.attempts[1]
-}
-
-func (l *oppositeGraphLocks) recordAcquired() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.acquired++
-	if l.acquired == 2 {
-		close(l.bothAcquired)
-	}
-}
-
-type oppositeGraphStore struct {
-	id    int
-	locks *oppositeGraphLocks
-	seen  bool
-}
-
-func (*oppositeGraphStore) ModuleFS(context.Context, string) (fs.FS, error) {
-	return nil, errors.New("unexpected ModuleFS")
-}
-
-func (s *oppositeGraphStore) LockModule(path string) (func(), error) {
-	firstShared := !s.seen && (path == "test/x" || path == "test/y")
-	if firstShared {
-		s.seen = true
-		s.locks.recordAttempt(s.id, path)
-		<-s.locks.attempted
-	}
-
-	lock := s.locks.lock(path)
-	<-lock
-	if firstShared && s.locks.attemptsDiffer() {
-		s.locks.recordAcquired()
-		<-s.locks.bothAcquired
-	}
-	return func() { lock <- struct{}{} }, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -512,9 +113,7 @@ func (s *oppositeGraphStore) LockModule(path string) (func(), error) {
 func TestNewBuilder(t *testing.T) {
 	t.Run("with workspace dir", func(t *testing.T) {
 		tmpDir := t.TempDir()
-		store := setupTestStore(t)
 		b, err := NewBuilder(Options{
-			Store:        store,
 			TargetMatrix: matrixForTest("amd64", "linux"),
 			WorkspaceDir: tmpDir,
 		})
@@ -526,9 +125,6 @@ func TestNewBuilder(t *testing.T) {
 		}
 		if got := b.targetMatrix.Combinations()[0]; got != "amd64-linux" {
 			t.Errorf("matrix = %q, want %q", got, "amd64-linux")
-		}
-		if b.store != store {
-			t.Error("store not set correctly")
 		}
 		if b.newRepo == nil {
 			t.Error("newRepo should be set to default")
@@ -560,12 +156,11 @@ func TestNewBuilder(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestBuild_EmptyTargets(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
-	results, err := b.Build(context.Background(), nil)
+	results, err := buildModules(context.Background(), b, nil, false)
 	if err != nil {
-		t.Fatalf("Build(nil) error = %v", err)
+		t.Fatalf("buildModules(nil) error = %v", err)
 	}
 	if len(results) != 0 {
 		t.Errorf("got %d results, want 0", len(results))
@@ -573,13 +168,12 @@ func TestBuild_EmptyTargets(t *testing.T) {
 }
 
 func TestBuild_TargetMatrixIsAppliedToReloadedFormula(t *testing.T) {
-	store := setupTestStore(t)
+	moduleFS := setupModuleFS(t)
 	matrix := classfile.Matrix{
 		Require: map[string][]string{"os": {"linux"}},
 		Options: map[string][]string{"ssl": {"openssl"}},
 	}
 	b, err := NewBuilder(Options{
-		Store:        store,
 		TargetMatrix: matrix,
 		WorkspaceDir: t.TempDir(),
 	})
@@ -591,13 +185,13 @@ func TestBuild_TargetMatrixIsAppliedToReloadedFormula(t *testing.T) {
 		return newMockRepo(filepath.Join(testSourceDir, modPath)), nil
 	}
 	mods, err := modules.Load(context.Background(), module.Version{Path: "test/targetmatrix", Version: "1.0.0"}, modules.Options{
-		FormulaStore: store,
-		Matrix:       matrix,
+		ModuleFS: moduleFS,
+		Matrix:   matrix,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	results, err := b.Build(context.Background(), mods)
+	results, err := buildModules(context.Background(), b, mods, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -607,23 +201,27 @@ func TestBuild_TargetMatrixIsAppliedToReloadedFormula(t *testing.T) {
 }
 
 func TestBuild_SlashInVersion(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 	wantRef := "refs/heads/feature/foo"
-	var gotRef string
+	wantRepoPath := "github.com/upstream/liba"
+	var gotRef, gotRepoPath string
 	sourceRepo := newMockRepo(filepath.Join(testSourceDir, "test/liba"))
 	sourceRepo.syncRef = &gotRef
-	b.newRepo = func(string) (vcs.Repo, error) {
+	b.newRepo = func(repoPath string) (vcs.Repo, error) {
+		gotRepoPath = repoPath
 		return sourceRepo, nil
 	}
-	root := &modules.Module{
-		FS:      os.DirFS(filepath.Join(testFormulaDir, "test", "liba", "1.0.0")),
-		Path:    "test/liba",
-		Version: wantRef,
+	root := Module{
+		FS:       os.DirFS(filepath.Join(testFormulaDir, "test", "liba", "1.0.0")),
+		Mod:      module.Version{Path: "test/liba", Version: wantRef},
+		RepoPath: wantRepoPath,
 	}
 
-	if _, err := b.Build(context.Background(), []*modules.Module{root}); err != nil {
+	if _, err := b.Build(context.Background(), root); err != nil {
 		t.Fatalf("Build() failed for slash-containing version: %v", err)
+	}
+	if gotRepoPath != wantRepoPath {
+		t.Fatalf("newRepo path = %q, want %q", gotRepoPath, wantRepoPath)
 	}
 	if gotRef != wantRef {
 		t.Fatalf("repo.Sync ref = %q, want %q", gotRef, wantRef)
@@ -664,124 +262,9 @@ func TestRunFormulaHook_RecoversPanic(t *testing.T) {
 	}
 }
 
-func TestBuild_LocksEntireDependencyGraph(t *testing.T) {
-	depA := mod("a/dep", "1.0.0")
-	depZ := mod("z/dep", "1.0.0")
-	root := mod("m/root", "1.0.0", depZ, depA)
-	paths := []string{"a/dep", "m/root", "z/dep"}
-	store := &graphLockStore{}
-	buildCache := &graphLockCache{store: store, paths: paths}
-	b := &Builder{
-		store:        store,
-		targetMatrix: matrixForTest("amd64", "linux"),
-		workspaceDir: t.TempDir(),
-		cache:        buildCache,
-	}
-
-	results, err := b.Build(context.Background(), []*modules.Module{root, depZ, depA})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(results) != 3 || buildCache.gets != 3 {
-		t.Fatalf("Build returned %d results and %d cache gets, want 3 each", len(results), buildCache.gets)
-	}
-	wantEvents := []string{
-		"lock a/dep", "lock m/root", "lock z/dep",
-		"unlock z/dep", "unlock m/root", "unlock a/dep",
-	}
-	if !slices.Equal(store.events, wantEvents) {
-		t.Fatalf("lock events = %q, want %q", store.events, wantEvents)
-	}
-	if len(store.held) != 0 {
-		t.Fatalf("locks remain held after Build: %v", store.held)
-	}
-}
-
-func TestBuild_ReleasesGraphLocksAfterLockError(t *testing.T) {
-	dep := mod("a/dep", "1.0.0")
-	root := mod("m/root", "1.0.0", dep)
-	wantErr := errors.New("lock failed")
-	store := &graphLockStore{failPath: "m/root", failErr: wantErr}
-	buildCache := &graphLockCache{store: store, paths: []string{"a/dep", "m/root"}}
-	b := &Builder{
-		store:        store,
-		targetMatrix: matrixForTest("amd64", "linux"),
-		workspaceDir: t.TempDir(),
-		cache:        buildCache,
-	}
-
-	if _, err := b.Build(context.Background(), []*modules.Module{root, dep}); !errors.Is(err, wantErr) {
-		t.Fatalf("Build error = %v, want %v", err, wantErr)
-	}
-	wantEvents := []string{"lock a/dep", "lock m/root", "unlock a/dep"}
-	if !slices.Equal(store.events, wantEvents) {
-		t.Fatalf("lock events = %q, want %q", store.events, wantEvents)
-	}
-	if len(store.held) != 0 {
-		t.Fatalf("locks remain held after failure: %v", store.held)
-	}
-	if buildCache.gets != 0 {
-		t.Fatalf("cache Get calls = %d, want 0", buildCache.gets)
-	}
-}
-
-func TestBuild_OppositeGraphOrdersDoNotDeadlock(t *testing.T) {
-	x1 := mod("test/x", "1.0.0")
-	y1 := mod("test/y", "1.0.0")
-	x1.Deps = []*modules.Module{y1}
-	root1 := mod("test/root1", "1.0.0", x1)
-
-	x2 := mod("test/x", "1.0.0")
-	y2 := mod("test/y", "1.0.0")
-	y2.Deps = []*modules.Module{x2}
-	root2 := mod("test/root2", "1.0.0", y2)
-
-	locks := newOppositeGraphLocks()
-	newBuilder := func(id int) *Builder {
-		return &Builder{
-			store:        &oppositeGraphStore{id: id, locks: locks},
-			targetMatrix: matrixForTest("amd64", "linux"),
-			workspaceDir: t.TempDir(),
-			cache: &recordingCache{hits: map[module.Version]cache.Entry{
-				{Path: "test/x", Version: "1.0.0"}:     {Metadata: "x"},
-				{Path: "test/y", Version: "1.0.0"}:     {Metadata: "y"},
-				{Path: "test/root1", Version: "1.0.0"}: {Metadata: "root1"},
-				{Path: "test/root2", Version: "1.0.0"}: {Metadata: "root2"},
-			}},
-		}
-	}
-	builder1 := newBuilder(0)
-	builder2 := newBuilder(1)
-
-	start := make(chan struct{})
-	done := make(chan error, 2)
-	go func() {
-		<-start
-		_, err := builder1.Build(context.Background(), []*modules.Module{root1, x1, y1})
-		done <- err
-	}()
-	go func() {
-		<-start
-		_, err := builder2.Build(context.Background(), []*modules.Module{root2, y2, x2})
-		done <- err
-	}()
-	close(start)
-
-	for range 2 {
-		select {
-		case err := <-done:
-			if err != nil {
-				t.Fatal(err)
-			}
-		case <-time.After(5 * time.Second):
-			t.Fatal("Build deadlocked while acquiring opposite graph orders")
-		}
-	}
-}
-
 func TestBuild_RepoCreationError(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
 	wantErr := errors.New("repo creation failed")
 	b.newRepo = func(repoPath string) (vcs.Repo, error) {
@@ -790,11 +273,11 @@ func TestBuild_RepoCreationError(t *testing.T) {
 
 	main := module.Version{Path: "test/liba", Version: "1.0.0"}
 	ctx := context.Background()
-	mods, err := modules.Load(ctx, main, modules.Options{FormulaStore: store})
+	mods, err := modules.Load(ctx, main, modules.Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("modules.Load() failed: %v", err)
 	}
-	_, err = b.Build(ctx, mods)
+	_, err = buildModules(ctx, b, mods, false)
 	if err == nil {
 		t.Fatal("Build() error = nil, want error")
 	}
@@ -804,8 +287,8 @@ func TestBuild_RepoCreationError(t *testing.T) {
 }
 
 func TestBuild_SyncError(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
 	wantErr := errors.New("sync failed")
 	b.newRepo = func(repoPath string) (vcs.Repo, error) {
@@ -814,11 +297,11 @@ func TestBuild_SyncError(t *testing.T) {
 
 	main := module.Version{Path: "test/liba", Version: "1.0.0"}
 	ctx := context.Background()
-	mods, err := modules.Load(ctx, main, modules.Options{FormulaStore: store})
+	mods, err := modules.Load(ctx, main, modules.Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("modules.Load() failed: %v", err)
 	}
-	_, err = b.Build(ctx, mods)
+	_, err = buildModules(ctx, b, mods, false)
 	if err == nil {
 		t.Fatal("Build() error = nil, want error")
 	}
@@ -827,167 +310,127 @@ func TestBuild_SyncError(t *testing.T) {
 	}
 }
 
-// ---------------------------------------------------------------------------
-// Build cache detail tests (not covered by e2e)
-// ---------------------------------------------------------------------------
+func seedModule(t *testing.T, b *Builder, mod module.Version, info metainfo.Info) string {
+	t.Helper()
+	dir, err := b.installDir(mod.Path, mod.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(dir, metainfo.File)
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data, err := metainfo.Encode(info, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func moduleInfo(t *testing.T, dir string) metainfo.Info {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(dir, metainfo.File))
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := metainfo.Decode(data, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
 
 func TestBuild_PrePopulatedCache(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
-
-	// Pre-populate cache with a different metadata value
-	cache := &buildCache{}
-	cache.set("1.0.0", "amd64-linux", &buildEntry{
-		Metadata:  "-lPRECACHED",
-		BuildTime: time.Now(),
-	})
-	if err := b.saveCache("test/liba", cache); err != nil {
-		t.Fatalf("saveCache() failed: %v", err)
-	}
-
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 	main := module.Version{Path: "test/liba", Version: "1.0.0"}
-	results, _ := loadAndBuild(t, b, store, main)
-
-	// Should return pre-cached metadata, not the formula-defined "-lA"
-	if results[0].Metadata != "-lPRECACHED" {
-		t.Errorf("metadata = %q, want %q (from pre-populated cache)", results[0].Metadata, "-lPRECACHED")
-	}
-	if results[0].Module != main {
-		t.Errorf("module = %+v, want %+v", results[0].Module, main)
+	dir := seedModule(t, b, main, metainfo.Info{Metadata: "-lPRECACHED"})
+	results := loadAndBuild(t, b, setupModuleFS(t), main, false)
+	want := Result{Module: main, Metadata: "-lPRECACHED", OutputDir: dir}
+	if len(results) != 1 || results[0] != want {
+		t.Fatalf("results = %+v, want %+v", results, want)
 	}
 }
 
-func TestBuild_CacheWrittenCorrectly(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
-
-	main := module.Version{Path: "test/liba", Version: "1.0.0"}
-	results, _ := loadAndBuild(t, b, store, main)
-	if len(results) != 1 || results[0].Module != main {
-		t.Errorf("results = %+v, want module %s@%s", results, main.Path, main.Version)
+func TestBuild_RestoredDependencyReplacesLocalResult(t *testing.T) {
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
+	moduleFS := setupModuleFS(t)
+	dep := module.Version{Path: "test/liba", Version: "1.0.0"}
+	first := loadAndBuild(t, b, moduleFS, dep, false)
+	if len(first) != 1 || first[0].Metadata != "-lA" {
+		t.Fatalf("initial build = %+v, want -lA", first)
 	}
 
-	// Load the cache file and verify its content
-	cache, err := b.loadCache("test/liba")
-	if err != nil {
-		t.Fatalf("loadCache() failed: %v", err)
-	}
-	entry, ok := cache.get("1.0.0", "amd64-linux")
-	if !ok {
-		t.Fatal("cache entry not found for 1.0.0-amd64-linux")
-	}
-	if entry.Metadata != "-lA" {
-		t.Errorf("cached metadata = %q, want %q", entry.Metadata, "-lA")
-	}
-	if entry.BuildTime.IsZero() {
-		t.Error("cache build time should not be zero")
-	}
-
-	// Verify it's valid JSON on disk
-	cacheDir, _ := b.cacheDir("test/liba")
-	data, err := os.ReadFile(filepath.Join(cacheDir, cacheFile))
-	if err != nil {
-		t.Fatalf("ReadFile() failed: %v", err)
-	}
-	var raw map[string]interface{}
-	if err := json.Unmarshal(data, &raw); err != nil {
-		t.Fatalf("cache file is not valid JSON: %v", err)
+	// Another worker published liba first. Visiting the restored dependency
+	// must replace the local flags before depresult reads ctx.BuildResult.
+	seedModule(t, b, dep, metainfo.Info{Metadata: "-lPUBLISHED"})
+	root := module.Version{Path: "test/depresult", Version: "1.0.0"}
+	results := loadAndBuild(t, b, moduleFS, root, false)
+	if len(results) != 2 || results[0].Metadata != "-lPUBLISHED" || results[1].Metadata != "-lPUBLISHED -lDR" {
+		t.Fatalf("after restore = %+v, want published dependency flags", results)
 	}
 }
 
-func TestBuild_CacheAccumulatesMultipleVersions(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
-
+func TestBuild_InvalidMetainfo(t *testing.T) {
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 	main := module.Version{Path: "test/liba", Version: "1.0.0"}
-	loadAndBuild(t, b, store, main)
-
-	// Manually add another version to the cache
-	cache, _ := b.loadCache("test/liba")
-	cache.set("2.0.0", "amd64-linux", &buildEntry{
-		Metadata:  "-lA2",
-		BuildTime: time.Now(),
-	})
-	b.saveCache("test/liba", cache)
-
-	// Build again - should still hit cache for 1.0.0
-	results, _ := loadAndBuild(t, b, store, main)
-	if results[0].Metadata != "-lA" {
-		t.Errorf("metadata = %q, want %q", results[0].Metadata, "-lA")
+	dir := seedModule(t, b, main, metainfo.Info{Metadata: "-lOLD"})
+	if err := os.WriteFile(filepath.Join(dir, metainfo.File), []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
 	}
-
-	// Verify both entries exist
-	cache, _ = b.loadCache("test/liba")
-	if _, ok := cache.get("1.0.0", "amd64-linux"); !ok {
-		t.Error("cache miss for 1.0.0")
+	results := loadAndBuild(t, b, setupModuleFS(t), main, false)
+	if len(results) != 1 || results[0].Module != main || results[0].Metadata != "-lA" {
+		t.Fatalf("results = %+v, want fresh liba build", results)
 	}
-	if _, ok := cache.get("2.0.0", "amd64-linux"); !ok {
-		t.Error("cache miss for 2.0.0")
+	if info := moduleInfo(t, dir); info.Metadata != "-lA" {
+		t.Fatalf("rebuilt metadata = %q, want -lA", info.Metadata)
 	}
 }
 
-func TestBuild_CustomCacheReceivesBuiltArtifacts(t *testing.T) {
-	store := setupTestStore(t)
-	c := &recordingCache{}
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
-	b.cache = c
+func TestBuild_MultipleVersions(t *testing.T) {
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
+	main := module.Version{Path: "test/liba", Version: "1.0.0"}
+	loadAndBuild(t, b, moduleFS, main, false)
+	other := module.Version{Path: main.Path, Version: "2.0.0"}
+	dir := seedModule(t, b, other, metainfo.Info{Metadata: "-lA2"})
+	results := loadAndBuild(t, b, moduleFS, main, false)
+	if results[0].Metadata != "-lA" || moduleInfo(t, results[0].OutputDir).Metadata != "-lA" || moduleInfo(t, dir).Metadata != "-lA2" {
+		t.Fatal("expected separate metadata for liba 1.0.0 and 2.0.0")
+	}
+}
 
+func TestBuild_DependencyMetainfo(t *testing.T) {
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 	main := module.Version{Path: "test/depresult", Version: "1.0.0"}
-	results, mods := loadAndBuild(t, b, store, main)
-
-	if len(results) != 2 {
-		t.Fatalf("results len = %d, want 2", len(results))
-	}
-	if len(c.puts) != 2 {
-		t.Fatalf("cache puts len = %d, want 2", len(c.puts))
-	}
 	liba := module.Version{Path: "test/liba", Version: "1.0.0"}
-	if c.puts[0].key.Module != liba {
-		t.Fatalf("cache puts[0] module = %+v, want %+v", c.puts[0].key.Module, liba)
+	seedModule(t, b, main, metainfo.Info{
+		Metadata: "-lOLD",
+		Deps:     []module.Version{{Path: liba.Path, Version: "0.9.0"}},
+	})
+	results := loadAndBuild(t, b, setupModuleFS(t), main, false)
+	if len(results) != 2 || results[0].Module != liba || results[1].Module != main {
+		t.Fatalf("results = %+v, want liba followed by depresult", results)
 	}
-	if c.puts[0].entry.Metadata != "-lA" {
-		t.Fatalf("cache puts[0] metadata = %q, want -lA", c.puts[0].entry.Metadata)
+	if info := moduleInfo(t, results[0].OutputDir); info.Metadata != "-lA" || len(info.Deps) != 0 {
+		t.Fatalf("liba metadata = %+v, want -lA and no deps", info)
 	}
-	if c.puts[0].entry.Deps != nil {
-		t.Fatalf("cache puts[0] deps = %+v, want nil", c.puts[0].entry.Deps)
-	}
-	if _, err := fs.Stat(c.puts[0].output, "."); err != nil {
-		t.Fatalf("cache puts[0] output is not readable: %v", err)
-	}
-	depresult := module.Version{Path: "test/depresult", Version: "1.0.0"}
-	if c.puts[1].key.Module != depresult {
-		t.Fatalf("cache puts[1] module = %+v, want %+v", c.puts[1].key.Module, depresult)
-	}
-	wantDeps := []module.Version{liba}
-	if !slices.Equal(c.puts[1].entry.Deps, wantDeps) {
-		t.Fatalf("cache puts[1] deps = %+v, want %+v", c.puts[1].entry.Deps, wantDeps)
-	}
-	if _, ok := findResult(results, b, mods, "test/depresult"); !ok {
-		t.Fatal("missing result for test/depresult")
+	if info := moduleInfo(t, results[1].OutputDir); info.Metadata != "-lA -lDR" || !slices.Equal(info.Deps, []module.Version{liba}) {
+		t.Fatalf("depresult metadata = %+v, want fresh build with liba@1.0.0", info)
 	}
 }
 
-func TestBuild_CustomCacheHitSkipsOnBuild(t *testing.T) {
-	store := setupTestStore(t)
-	c := &recordingCache{
-		hits: map[module.Version]cache.Entry{
-			{Path: "test/liba", Version: "1.0.0"}: {Metadata: "-lCUSTOM"},
-		},
-	}
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
-	b.cache = c
-
-	main := module.Version{Path: "test/liba", Version: "1.0.0"}
-	results, _ := loadAndBuild(t, b, store, main)
-
-	if len(results) != 1 {
-		t.Fatalf("results len = %d, want 1", len(results))
-	}
-	if results[0].Metadata != "-lCUSTOM" {
-		t.Fatalf("metadata = %q, want -lCUSTOM", results[0].Metadata)
-	}
-	if len(c.puts) != 0 {
-		t.Fatalf("cache puts len = %d, want 0", len(c.puts))
+func TestBuild_ReuseIgnoresDependencyOrder(t *testing.T) {
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
+	main := module.Version{Path: "test/diamond", Version: "1.0.0"}
+	liba := module.Version{Path: "test/liba", Version: "1.0.0"}
+	libb := module.Version{Path: "test/libb", Version: "1.0.0"}
+	seedModule(t, b, main, metainfo.Info{Deps: []module.Version{libb, liba}})
+	results := loadAndBuild(t, b, setupModuleFS(t), main, false)
+	if got := results[len(results)-1]; got.Module != main || got.Metadata != "" {
+		t.Fatalf("result = %+v, want to reuse diamond with empty metadata", got)
 	}
 }
 
@@ -996,21 +439,21 @@ func TestBuild_CustomCacheHitSkipsOnBuild(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 // TestBuild_RunTest_DisabledSkipsOnTest verifies that OnTest callbacks are not
-// invoked when Builder.runTest is false, even if the formula defines one.
+// invoked when Module.RunTest is false, even if the formula defines one.
 func TestBuild_RunTest_DisabledSkipsOnTest(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 	// runTest is false by default.
 
 	main := module.Version{Path: "test/testfail", Version: "1.0.0"}
 	ctx := context.Background()
-	mods, err := modules.Load(ctx, main, modules.Options{FormulaStore: store})
+	mods, err := modules.Load(ctx, main, modules.Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("modules.Load() failed: %v", err)
 	}
 
 	// test/testfail defines an OnTest hook that fails if it runs.
-	results, err := b.Build(ctx, mods)
+	results, err := buildModules(ctx, b, mods, false)
 	if err != nil {
 		t.Fatalf("Build() error = %v, want nil", err)
 	}
@@ -1023,18 +466,17 @@ func TestBuild_RunTest_DisabledSkipsOnTest(t *testing.T) {
 // enabled, OnTest runs after OnBuild and its errors are wrapped with context
 // identifying the failing module.
 func TestBuild_RunTest_EnabledSurfacesOnTestError(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
-	b.runTest = true
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
 	main := module.Version{Path: "test/testfail", Version: "1.0.0"}
 	ctx := context.Background()
-	mods, err := modules.Load(ctx, main, modules.Options{FormulaStore: store})
+	mods, err := modules.Load(ctx, main, modules.Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("modules.Load() failed: %v", err)
 	}
 
-	_, err = b.Build(ctx, mods)
+	_, err = buildModules(ctx, b, mods, true)
 	if err == nil {
 		t.Fatal("Build() error = nil, want onTest failure")
 	}
@@ -1044,6 +486,13 @@ func TestBuild_RunTest_EnabledSurfacesOnTestError(t *testing.T) {
 	if !strings.Contains(err.Error(), "nonexistent.txt") {
 		t.Errorf("error = %v, want the missing file name", err)
 	}
+	dir, err := b.installDir(main.Path, main.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, metainfo.File)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("metadata after failed OnTest: %v, want no file", err)
+	}
 }
 
 // TestBuild_RunTest_ReusesCacheWhenHit verifies that runTest=true reuses the
@@ -1051,30 +500,19 @@ func TestBuild_RunTest_EnabledSurfacesOnTestError(t *testing.T) {
 // as-is) and OnTest still runs against the cached artifacts. The cache entry
 // must not be rewritten since nothing was rebuilt.
 func TestBuild_RunTest_ReusesCacheWhenHit(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
-	b.runTest = true
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
-	// Pre-populate cache with a sentinel metadata value. If the cache is
-	// consulted and reused (as the new behavior requires), Build() will
-	// return this value without re-running OnBuild.
-	cache := &buildCache{}
-	cache.set("1.0.0", "amd64-linux", &buildEntry{
-		Metadata:  "-lCACHED",
-		BuildTime: time.Now(),
-	})
-	if err := b.saveCache("test/testhook", cache); err != nil {
-		t.Fatalf("saveCache() failed: %v", err)
-	}
+	seedModule(t, b, module.Version{Path: "test/testhook", Version: "1.0.0"}, metainfo.Info{Metadata: "-lCACHED"})
 
 	main := module.Version{Path: "test/testhook", Version: "1.0.0"}
 	ctx := context.Background()
-	mods, err := modules.Load(ctx, main, modules.Options{FormulaStore: store})
+	mods, err := modules.Load(ctx, main, modules.Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("modules.Load() failed: %v", err)
 	}
 
-	results, err := b.Build(ctx, mods)
+	results, err := buildModules(ctx, b, mods, true)
 	if err != nil {
 		t.Fatalf("Build() error = %v", err)
 	}
@@ -1092,15 +530,7 @@ func TestBuild_RunTest_ReusesCacheWhenHit(t *testing.T) {
 		t.Errorf("metadata = %+v, want last entry %q (cache should be reused)", results, "-lCACHED")
 	}
 
-	// Cache entry must remain the same sentinel (nothing new to save).
-	cacheAfter, err := b.loadCache("test/testhook")
-	if err != nil {
-		t.Fatalf("loadCache() failed: %v", err)
-	}
-	entry, ok := cacheAfter.get("1.0.0", "amd64-linux")
-	if !ok {
-		t.Fatal("cache entry removed; expected pre-populated entry to remain")
-	}
+	entry := moduleInfo(t, results[0].OutputDir)
 	if entry.Metadata != "-lCACHED" {
 		t.Errorf("cache metadata = %q after cache-hit test run, want %q (no rewrite expected)", entry.Metadata, "-lCACHED")
 	}
@@ -1110,20 +540,19 @@ func TestBuild_RunTest_ReusesCacheWhenHit(t *testing.T) {
 // build cache on a cache miss: OnBuild runs, fresh metadata is produced,
 // and the result is persisted for later invocations to reuse.
 func TestBuild_RunTest_SavesCacheOnMiss(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
-	b.runTest = true
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
 	// No pre-populated cache: this is a cache miss.
 
 	main := module.Version{Path: "test/testhook", Version: "1.0.0"}
 	ctx := context.Background()
-	mods, err := modules.Load(ctx, main, modules.Options{FormulaStore: store})
+	mods, err := modules.Load(ctx, main, modules.Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("modules.Load() failed: %v", err)
 	}
 
-	results, err := b.Build(ctx, mods)
+	results, err := buildModules(ctx, b, mods, true)
 	if err != nil {
 		t.Fatalf("Build() error = %v", err)
 	}
@@ -1139,16 +568,7 @@ func TestBuild_RunTest_SavesCacheOnMiss(t *testing.T) {
 		t.Errorf("metadata = %+v, want last entry %q (OnBuild should run on cache miss)", results, "-lHOOK")
 	}
 
-	// Cache must have been written with the freshly-built metadata so the
-	// next invocation can reuse it.
-	cacheAfter, err := b.loadCache("test/testhook")
-	if err != nil {
-		t.Fatalf("loadCache() failed: %v", err)
-	}
-	entry, ok := cacheAfter.get("1.0.0", "amd64-linux")
-	if !ok {
-		t.Fatal("cache entry missing; expected cache write after cache-miss test run")
-	}
+	entry := moduleInfo(t, results[0].OutputDir)
 	if entry.Metadata != "-lHOOK" {
 		t.Errorf("cache metadata = %q, want %q (cache should be written)", entry.Metadata, "-lHOOK")
 	}
@@ -1160,19 +580,18 @@ func TestBuild_RunTest_SavesCacheOnMiss(t *testing.T) {
 // target is a downstream consumer. This matches the product design
 // (issues/106 §9): "onTest runs only after the main module build".
 func TestBuild_RunTest_DepOnTestNotInvoked(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
-	b.runTest = true
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
 	// Both test/hookdep and its dependency test/testhook define OnTest.
 	main := module.Version{Path: "test/hookdep", Version: "1.0.0"}
 	ctx := context.Background()
-	mods, err := modules.Load(ctx, main, modules.Options{FormulaStore: store})
+	mods, err := modules.Load(ctx, main, modules.Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("modules.Load() failed: %v", err)
 	}
 
-	results, err := b.Build(ctx, mods)
+	results, err := buildModules(ctx, b, mods, true)
 	if err != nil {
 		t.Fatalf("Build() error = %v, want nil (dep OnTest must not run)", err)
 	}
@@ -1188,43 +607,36 @@ func TestBuild_RunTest_DepOnTestNotInvoked(t *testing.T) {
 }
 
 // TestBuild_RunTest_DepCacheStillUsed verifies that when runTest is enabled,
-// only the root target bypasses the build cache. Dependencies whose entries
+// only the root target runs OnTest. Dependencies whose entries
 // exist in the cache must still short-circuit through cache lookup so test
 // runs do not pay the cost of rebuilding the full dependency tree.
 func TestBuild_RunTest_DepCacheStillUsed(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
-	b.runTest = true
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
-	// Pre-populate liba's cache with a sentinel metadata; if liba is rebuilt
-	// it would produce "-lA" instead, so the sentinel is a unique cache signal.
-	cache := &buildCache{}
-	cache.set("1.0.0", "amd64-linux", &buildEntry{
-		Metadata:  "-lA-CACHED",
-		BuildTime: time.Now(),
-	})
-	if err := b.saveCache("test/liba", cache); err != nil {
-		t.Fatalf("saveCache() failed: %v", err)
-	}
+	seedModule(t, b, module.Version{Path: "test/liba", Version: "1.0.0"}, metainfo.Info{Metadata: "-lA-CACHED"})
 
 	main := module.Version{Path: "test/depresult", Version: "1.0.0"}
 	ctx := context.Background()
-	mods, err := modules.Load(ctx, main, modules.Options{FormulaStore: store})
+	mods, err := modules.Load(ctx, main, modules.Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("modules.Load() failed: %v", err)
 	}
 
-	results, err := b.Build(ctx, mods)
+	results, err := buildModules(ctx, b, mods, true)
 	if err != nil {
 		t.Fatalf("Build() error = %v", err)
 	}
 
-	libaResult, ok := findResult(results, b, mods, "test/liba")
+	libaResult, ok := findResult(results, "test/liba")
 	if !ok {
 		t.Fatal("missing result for test/liba")
 	}
 	if libaResult.Metadata != "-lA-CACHED" {
 		t.Errorf("liba metadata = %q, want %q (dep cache should be consulted under runTest)", libaResult.Metadata, "-lA-CACHED")
+	}
+	if got := results[len(results)-1].Metadata; got != "-lA-CACHED -lDR" {
+		t.Errorf("downstream metadata = %q, want restored liba flags", got)
 	}
 }
 
@@ -1233,15 +645,15 @@ func TestBuild_RunTest_DepCacheStillUsed(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestBuild_EnvRestoration(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
 	const envKey = "LLAR_BUILD_TEST_ENV"
 	os.Setenv(envKey, "original")
 	defer os.Unsetenv(envKey)
 
 	main := module.Version{Path: "test/liba", Version: "1.0.0"}
-	loadAndBuild(t, b, store, main)
+	loadAndBuild(t, b, moduleFS, main, false)
 
 	if got := os.Getenv(envKey); got != "original" {
 		t.Errorf("env %s = %q after Build, want %q (restored)", envKey, got, "original")
@@ -1249,8 +661,8 @@ func TestBuild_EnvRestoration(t *testing.T) {
 }
 
 func TestBuild_EnvRestoration_AfterError(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
 	const envKey = "LLAR_BUILD_TEST_ENV_ERR"
 	os.Setenv(envKey, "before_error")
@@ -1258,11 +670,11 @@ func TestBuild_EnvRestoration_AfterError(t *testing.T) {
 
 	main := module.Version{Path: "test/errmod", Version: "1.0.0"}
 	ctx := context.Background()
-	mods, err := modules.Load(ctx, main, modules.Options{FormulaStore: store})
+	mods, err := modules.Load(ctx, main, modules.Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("modules.Load() failed: %v", err)
 	}
-	_, _ = b.Build(ctx, mods)
+	_, _ = buildModules(ctx, b, mods, false)
 
 	// Environment should still be restored even after error
 	if got := os.Getenv(envKey); got != "before_error" {
@@ -1270,12 +682,68 @@ func TestBuild_EnvRestoration_AfterError(t *testing.T) {
 	}
 }
 
+func TestBuilder_InstallDir(t *testing.T) {
+	b := &Builder{workspaceDir: "/tmp/ws", targetMatrix: matrixForTest("amd64", "linux")}
+
+	dir, err := b.installDir("madler/zlib", "1.0.0")
+	if err != nil {
+		t.Fatalf("installDir() failed: %v", err)
+	}
+	want := filepath.Join("/tmp/ws", "madler/zlib@1.0.0-amd64-linux")
+	if dir != want {
+		t.Errorf("installDir() = %q, want %q", dir, want)
+	}
+}
+
+func TestBuilder_InstallDir_InvalidPath(t *testing.T) {
+	b := &Builder{workspaceDir: "/tmp/ws", targetMatrix: matrixForTest("amd64", "linux")}
+
+	_, err := b.installDir("", "1.0.0")
+	if err == nil {
+		t.Fatal("installDir('', ...) should fail")
+	}
+
+	_, err = b.installDir("/abs/path", "1.0.0")
+	if err == nil {
+		t.Fatal("installDir('/abs/path', ...) should fail")
+	}
+}
+
+func TestBuilder_InstallDir_DifferentMatrices(t *testing.T) {
+	b1 := &Builder{workspaceDir: "/tmp/ws", targetMatrix: matrixForTest("amd64", "linux")}
+	b2 := &Builder{workspaceDir: "/tmp/ws", targetMatrix: matrixForTest("arm64", "darwin")}
+
+	dir1, _ := b1.installDir("test/lib", "1.0.0")
+	dir2, _ := b2.installDir("test/lib", "1.0.0")
+
+	if dir1 == dir2 {
+		t.Errorf("same installDir for different matrices: %q", dir1)
+	}
+	if !strings.Contains(dir1, "amd64-linux") {
+		t.Errorf("dir1 %q should contain matrix string", dir1)
+	}
+	if !strings.Contains(dir2, "arm64-darwin") {
+		t.Errorf("dir2 %q should contain matrix string", dir2)
+	}
+}
+
+func TestBuilder_InstallDir_DifferentVersions(t *testing.T) {
+	b := &Builder{workspaceDir: "/tmp/ws", targetMatrix: matrixForTest("amd64", "linux")}
+
+	dir1, _ := b.installDir("test/lib", "1.0.0")
+	dir2, _ := b.installDir("test/lib", "2.0.0")
+
+	if dir1 == dir2 {
+		t.Errorf("same installDir for different versions: %q", dir1)
+	}
+}
+
 func TestBuild_InstallDirConvention(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
 	main := module.Version{Path: "test/liba", Version: "1.0.0"}
-	loadAndBuild(t, b, store, main)
+	loadAndBuild(t, b, moduleFS, main, false)
 
 	installDir, _ := b.installDir("test/liba", "1.0.0")
 
@@ -1292,68 +760,6 @@ func TestBuild_InstallDirConvention(t *testing.T) {
 	// Verify directory was created
 	if _, err := os.Stat(installDir); err != nil {
 		t.Errorf("installDir not created: %v", err)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// constructBuildList additional tests
-// ---------------------------------------------------------------------------
-
-func TestConstructBuildList_DuplicatePaths(t *testing.T) {
-	b := &Builder{}
-
-	// Modules with same path at different versions (MVS should have resolved this,
-	// but constructBuildList should handle it gracefully)
-	C := mod("C", "1.0.0")
-	B := mod("B", "1.0.0", C)
-	A := mod("A", "1.0.0", B, C)
-	got := b.constructBuildList([]*modules.Module{A, B, C})
-
-	// Each path should appear exactly once
-	seen := make(map[string]bool)
-	for _, m := range got {
-		if seen[m.Path] {
-			t.Errorf("duplicate path in build list: %s", m.Path)
-		}
-		seen[m.Path] = true
-	}
-	if len(got) != 3 {
-		t.Errorf("got %d modules, want 3", len(got))
-	}
-}
-
-func TestConstructBuildList_DepNotInTargets(t *testing.T) {
-	b := &Builder{}
-
-	// B depends on C, but C is not in targets
-	C := mod("C", "1.0.0")
-	B := mod("B", "1.0.0", C)
-	A := mod("A", "1.0.0", B)
-	got := b.constructBuildList([]*modules.Module{A, B})
-	// C should be skipped since it's not in targets
-	if want := "B@1.0.0 A@1.0.0"; paths(got) != want {
-		t.Errorf("got %q, want %q", paths(got), want)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// resolveModTransitiveDeps additional tests
-// ---------------------------------------------------------------------------
-
-func TestResolveModTransitiveDeps_ModNotInTargets(t *testing.T) {
-	b := &Builder{}
-
-	// mod's deps reference a module not in targets
-	D := mod("D", "1.0.0")
-	C := mod("C", "1.0.0", D)
-	B := mod("B", "1.0.0", C)
-	A := mod("A", "1.0.0", B, C)
-	targets := []*modules.Module{A, B, C} // D is NOT in targets
-
-	got := b.resolveModTransitiveDeps(targets, B)
-	// C is reachable, D is not in targets so skipped
-	if want := "C@1.0.0"; versions(got) != want {
-		t.Errorf("got %q, want %q", versions(got), want)
 	}
 }
 

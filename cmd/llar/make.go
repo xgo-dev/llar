@@ -1,4 +1,4 @@
-package internal
+package main
 
 import (
 	"context"
@@ -11,31 +11,16 @@ import (
 	"strings"
 
 	"github.com/goplus/llar/mod/module"
+	"github.com/goplus/llar/remote"
 	"github.com/goplus/llar/x/build"
-	"github.com/goplus/llar/x/formula/repo"
 	"github.com/goplus/llar/x/modules"
-	"github.com/goplus/llar/x/modules/modlocal"
 	"github.com/goplus/llar/x/runtime/formula"
-	"github.com/goplus/llar/x/vcs"
 	"github.com/spf13/cobra"
 )
 
 var makeVerbose bool
 var makeOutput string
 var makeJSON bool
-
-// newRemoteStore creates the remote formula store. Overridable for testing.
-var newRemoteStore = func() (repo.Store, error) {
-	formulaDir, err := repo.DefaultDir()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get formula dir: %w", err)
-	}
-	formulaRepo, err := vcs.NewRepo("github.com/goplus/llarhub")
-	if err != nil {
-		return nil, err
-	}
-	return repo.New(formulaDir, formulaRepo), nil
-}
 
 var makeCmd = &cobra.Command{
 	Use:                "make [module@version]",
@@ -54,14 +39,16 @@ func init() {
 }
 
 func runMake(cmd *cobra.Command, args []string) error {
-	pattern, version, isLocal, err := parseModuleArg(args[0])
+	return runBuild(cmd, args[0], false)
+}
+
+func runBuild(cmd *cobra.Command, arg string, runTest bool) error {
+	modPath, version, isLocal, err := parseModuleArg(arg)
 	if err != nil {
 		return err
 	}
 
-	ctx := context.Background()
-
-	if makeOutput != "" {
+	if !runTest && makeOutput != "" {
 		makeOutput, err = filepath.Abs(makeOutput)
 		if err != nil {
 			return fmt.Errorf("failed to resolve output path: %w", err)
@@ -72,45 +59,18 @@ func runMake(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-
-	// Set up remote formula store (always needed for deps)
-	remoteStore, err := newRemoteStore()
+	source, err := newFormulaSource()
 	if err != nil {
 		return err
 	}
 
-	if !isLocal {
-		return buildModule(ctx, remoteStore, pattern, version, matrix, false)
-	}
-
-	// Resolve local pattern
-	cwd, err := os.Getwd()
-	if err != nil {
-		return fmt.Errorf("failed to get working directory: %w", err)
-	}
-
-	localMods, err := modlocal.Resolve(cwd, pattern)
-	if err != nil {
-		return err
-	}
-
-	// Build overlay: local modules from disk, deps from remote
-	locals := make(map[string]string, len(localMods))
-	for _, m := range localMods {
-		locals[m.Path] = m.Dir
-	}
-	store := repo.NewOverlayStore(remoteStore, locals)
-
-	for _, m := range localMods {
-		ver := m.Version
-		if ver == "" {
-			ver = version // global @version from arg
-		}
-		if err := buildModule(ctx, store, m.Path, ver, matrix, false); err != nil {
+	if isLocal {
+		modPath, err = source.resolveLocal(modPath)
+		if err != nil {
 			return err
 		}
 	}
-	return nil
+	return buildModule(context.Background(), source, modPath, version, matrix, runTest)
 }
 
 func hostMatrix() formula.Matrix {
@@ -128,7 +88,7 @@ func hostMatrix() formula.Matrix {
 // dependencies still honor the build cache and do not have their onTest
 // hooks triggered — each dependency is verified by its own
 // `llar test <dep>` invocation.
-func buildModule(ctx context.Context, store repo.Store, modPath, version string, matrix formula.Matrix, runTest bool) error {
+func buildModule(ctx context.Context, source *formulaSource, modPath, version string, matrix formula.Matrix, runTest bool) error {
 	root := module.Version{Path: modPath, Version: version}
 	var targetOS, targetArch string
 	if values := matrix.Require["os"]; len(values) > 0 {
@@ -145,8 +105,8 @@ func buildModule(ctx context.Context, store repo.Store, modPath, version string,
 		return fmt.Errorf("llar make cannot build %s/%s target on %s/%s host", targetOS, targetArch, runtime.GOOS, runtime.GOARCH)
 	}
 	loadOpts := modules.Options{
-		FormulaStore: store,
-		Matrix:       matrix,
+		ModuleFS: source.moduleFS,
+		Matrix:   matrix,
 	}
 	mods, err := modules.Load(ctx, root, loadOpts)
 	if err != nil {
@@ -159,9 +119,7 @@ func buildModule(ctx context.Context, store repo.Store, modPath, version string,
 	}
 
 	buildOpts := build.Options{
-		Store:        store,
 		TargetMatrix: matrix,
-		RunTest:      runTest,
 		Stdout:       buildOutput,
 		Stderr:       buildOutput,
 	}
@@ -172,22 +130,14 @@ func buildModule(ctx context.Context, store repo.Store, modPath, version string,
 		}
 		defer os.RemoveAll(tmpDir)
 		buildOpts.WorkspaceDir = tmpDir
-	}
-
-	if buildOpts.WorkspaceDir == "" {
-		workspaceDir, err := defaultWorkspaceDir()
+	} else {
+		buildOpts.WorkspaceDir, err = defaultWorkspaceDir()
 		if err != nil {
 			return fmt.Errorf("failed to get workspace dir: %w", err)
 		}
-		buildOpts.WorkspaceDir = workspaceDir
-	}
-	buildOpts.Cache = build.NewLocalCache(buildOpts.WorkspaceDir)
-	builder, err := build.NewBuilder(buildOpts)
-	if err != nil {
-		return fmt.Errorf("failed to create builder: %w", err)
 	}
 
-	results, err := builder.Build(ctx, mods)
+	results, err := buildWithLocks(ctx, &buildOpts, mods, source.lockModule, runTest)
 	if err != nil {
 		return fmt.Errorf("failed to build %s@%s: %w", modPath, version, err)
 	}
@@ -217,6 +167,38 @@ func buildModule(ctx context.Context, store repo.Store, modPath, version string,
 		}
 	}
 
+	return nil
+}
+
+// Restore only missing artifacts. The builder still checks dependency versions
+// and runs the root's OnTest, e.g. for a cached libpng built against zlib.
+func restoreArtifacts(ctx context.Context, mods []*modules.Module, workspace string, matrix formula.Matrix) error {
+	target, err := remoteMatrix(matrix)
+	if err != nil {
+		// Custom requirements have no public key. Dropping one could select
+		// a different build, e.g. the default library instead of debug=true.
+		return nil
+	}
+	var client remote.Client
+	matrixStr := matrix.Combinations()[0]
+	for _, m := range mods {
+		mod := module.Version{Path: m.Path, Version: m.Version}
+		dir, err := artifactDir(workspace, mod, matrixStr)
+		if err != nil {
+			return err
+		}
+		if _, err := localArtifact(dir); err == nil {
+			continue
+		}
+		resp, err := client.Download(ctx, remote.Artifact{Module: mod, Matrix: target})
+		if err != nil {
+			// An offline build or a missing release can still use source.
+			continue
+		}
+		if _, err := installResponse(resp, dir); err != nil {
+			return fmt.Errorf("install artifact %s@%s: %w", mod.Path, mod.Version, err)
+		}
+	}
 	return nil
 }
 

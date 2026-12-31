@@ -12,7 +12,6 @@ import (
 	"github.com/goplus/llar/mod/module"
 	"github.com/goplus/llar/mod/versions"
 	"github.com/goplus/llar/x/formula"
-	"github.com/goplus/llar/x/formula/repo"
 	"github.com/goplus/llar/x/internal/mvs"
 	"github.com/goplus/llar/x/vcs"
 
@@ -60,9 +59,11 @@ type Module struct {
 
 // Options contains options for Load.
 type Options struct {
-	// FormulaStore is the store for downloading and caching formulas.
-	FormulaStore repo.Store
-	Matrix       classfile.Matrix
+	// ModuleFS opens the formula directory for a module path, e.g. "madler/zlib".
+	// Load may request different modules concurrently. The returned FS must
+	// implement fs.ReadFileFS and remain usable by the returned modules.
+	ModuleFS func(ctx context.Context, modPath string) (fs.FS, error)
+	Matrix   classfile.Matrix
 }
 
 func latestVersion(ctx context.Context, modPath string, repo vcs.Repo, comparator func(v1, v2 module.Version) int) (version string, err error) {
@@ -107,7 +108,6 @@ func (c *formulaContext) compareModuleVersion(ctx context.Context, p, v1, v2 str
 
 // moduleOf obtains the formula source for the given module path.
 func (c *formulaContext) moduleOf(ctx context.Context, modPath string) (*formulaModule, error) {
-	// ModuleFS always fetches the formula from the latest commit.
 	fs, err := c.moduleFS(ctx, modPath)
 	if err != nil {
 		return nil, err
@@ -171,7 +171,7 @@ func Load(ctx context.Context, main module.Version, opts Options) ([]*Module, er
 		return nil, err
 	}
 
-	context := newFormulaContext(opts.FormulaStore.ModuleFS, opts.Matrix)
+	context := newFormulaContext(opts.ModuleFS, opts.Matrix)
 
 	mainMod, err := context.moduleOf(ctx, main.Path)
 	if err != nil {
@@ -249,10 +249,8 @@ func Load(ctx context.Context, main module.Version, opts Options) ([]*Module, er
 		if mod.Path == main.Path && mod.Version == main.Version {
 			deps = modules[1:]
 		} else {
-			// only direct deps, this is because we don't know how to build
-			// so only keep necessary information to allow build compute the dependencies more flexibly
-			// However, the Deps in `project` must contain all dependencies,
-			// we will resolve all transitive dependencies in the build module.
+			// Keep the declared requirements here (e.g. C@1). Visit and Deps
+			// follow the versions selected by MVS (e.g. C@2).
 			reqs, _ := graph.RequiredBy(module.Version{mod.Path, mod.Version})
 			deps = context.convertToModules(reqs, sources)
 		}

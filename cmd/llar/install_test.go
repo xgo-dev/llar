@@ -1,4 +1,4 @@
-package internal
+package main
 
 import (
 	"bytes"
@@ -15,8 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/goplus/llar/internal/artifact/archiver"
-	"github.com/goplus/llar/internal/metadata"
+	"github.com/goplus/llar/internal/metainfo"
 	"github.com/goplus/llar/mod/module"
 	"github.com/goplus/llar/x/runtime/formula"
 )
@@ -146,12 +145,12 @@ func TestInstallCommand(t *testing.T) {
 		t.Fatalf("output artifact: %v", err)
 	}
 	extracted := t.TempDir()
-	data, err := archiver.Unpack(output, extracted)
-	if err != nil {
-		t.Fatal(err)
+	files := readZip(t, output)
+	if got := string(files["include/root.h"]); got != "root" {
+		t.Fatalf("exported include/root.h = %q, want root", got)
 	}
-	assertInstallFile(t, filepath.Join(extracted, "include", "root.h"), "root")
-	archiveInfo, err := metadata.Decode(data, extracted)
+	data := files[metainfo.File]
+	archiveInfo, err := metainfo.Decode(data, extracted)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -373,8 +372,8 @@ func TestInstallDownloadsRootAndDependencies(t *testing.T) {
 
 	assertInstallFile(t, filepath.Join(depDir, "lib", "libdep.a"), "dep")
 	assertInstallFile(t, filepath.Join(rootDir, "include", "root.h"), "root")
-	assertInstallCache(t, workspaceDir, "test/dep", "v1.2.3", matrixStr, "-L"+filepath.Join(depDir, "lib")+" -ldep")
-	assertInstallCache(t, workspaceDir, "test/root", "v1.0.0", matrixStr, "-I"+filepath.Join(rootDir, "include")+" -lroot")
+	assertInstallMetadata(t, depDir, "-L"+filepath.Join(depDir, "lib")+" -ldep")
+	assertInstallMetadata(t, rootDir, "-I"+filepath.Join(rootDir, "include")+" -lroot")
 
 	var plain bytes.Buffer
 	if err := writeModuleResult(&plain, result, false); err != nil {
@@ -408,6 +407,48 @@ func TestInstallDownloadsRootAndDependencies(t *testing.T) {
 
 }
 
+func TestMakeInstallReuse(t *testing.T) {
+	setupLocalLiba(t)
+	if _, err := runMakeCmd(t, "./@1.0.0"); err != nil {
+		t.Fatal(err)
+	}
+
+	archive := makeInstallArtifact(t, ".zip", "lib/liba.a", "prebuilt", "/build", "-L/build/lib -lprebuilt", nil)
+	downloads := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/liba.zip" {
+			downloads++
+			_, _ = w.Write(archive)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-cmdjsonl")
+		writeInstallCommand(t, w, "artifact", map[string]string{
+			"id": "test/liba@1.0.0", "type": "zip", "url": "/liba.zip",
+		})
+	}))
+	defer server.Close()
+
+	result, err := install(t.Context(), nil, server.URL, "test/liba@1.0.0", hostMatrix())
+	if err != nil || downloads != 0 || result.Metadata != "-lA" {
+		t.Fatalf("install after make = %+v, %v, downloads = %d, want local build", result, err, downloads)
+	}
+
+	// An interrupted metadata write should force a download. The next make
+	// must pick up the prebuilt flags without running the local formula.
+	if err := os.WriteFile(filepath.Join(result.OutputDir, metainfo.File), []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	want := "-L" + filepath.Join(result.OutputDir, "lib") + " -lprebuilt"
+	result, err = install(t.Context(), nil, server.URL, "test/liba@1.0.0", hostMatrix())
+	if err != nil || downloads != 1 || result.Metadata != want {
+		t.Fatalf("install = %+v, %v, downloads = %d, want one download", result, err, downloads)
+	}
+	out, err := runMakeCmd(t, "./@1.0.0")
+	if err != nil || strings.TrimSpace(out) != want {
+		t.Fatalf("make after install = %q, %v, want %q", out, err, want)
+	}
+}
+
 func TestInstallSkipsCachedArtifacts(t *testing.T) {
 	workspaceDir := isolatedWorkspaceDir(t)
 	matrix := hostMatrix()
@@ -421,7 +462,7 @@ func TestInstallSkipsCachedArtifacts(t *testing.T) {
 
 	depDir := filepath.Join(workspaceDir, fmt.Sprintf("test/dep@v1.2.3-%s", matrixStr))
 	depMetadata := "-L" + filepath.Join(depDir, "lib") + " -ldep"
-	prepopulateCache(t, workspaceDir, "test/dep", "v1.2.3", matrixStr, depMetadata)
+	prepopulateArtifact(t, workspaceDir, "test/dep", "v1.2.3", matrixStr, depMetadata)
 	depSentinel := filepath.Join(depDir, "cached.txt")
 	if err := os.WriteFile(depSentinel, []byte("cached dependency"), 0o644); err != nil {
 		t.Fatal(err)
@@ -698,10 +739,10 @@ func TestInstallReturnsInvalidModulePath(t *testing.T) {
 	}
 }
 
-func TestInstallReturnsCacheError(t *testing.T) {
+func TestInstallReturnsMetainfoWriteError(t *testing.T) {
 	matrix := hostMatrix()
 	query := url.Values{"arch": {runtime.GOARCH}, "os": {runtime.GOOS}}.Encode()
-	rootArchive := makeInstallArtifact(t, ".zip", "include/root.h", "root", "/build/root", "-lroot", nil)
+	rootArchive := makeInstallArtifact(t, ".zip", ".llar", "not a directory", "/build/root", "-lroot", nil)
 	var server *httptest.Server
 	server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -718,16 +759,10 @@ func TestInstallReturnsCacheError(t *testing.T) {
 	}))
 	defer server.Close()
 
-	workspaceDir := isolatedWorkspaceDir(t)
-	if err := os.MkdirAll(filepath.Join(workspaceDir, "test"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(workspaceDir, "test", "root"), []byte("not a directory"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	isolatedWorkspaceDir(t)
 	_, err := install(context.Background(), nil, server.URL, "test/root", matrix)
-	if err == nil || !strings.Contains(err.Error(), "cache artifact test/root@v1.0.0") {
-		t.Fatalf("install() error = %v, want cache error", err)
+	if err == nil || !strings.Contains(err.Error(), "install artifact test/root@v1.0.0") || !strings.Contains(err.Error(), ".llar") {
+		t.Fatalf("install() error = %v, want metadata write error", err)
 	}
 }
 
@@ -741,12 +776,12 @@ func makeInstallArtifact(t *testing.T, suffix, name, contents, buildDir, value s
 	if err := os.WriteFile(path, []byte(contents), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	data, err := metadata.Encode(metadata.Info{Metadata: value, Deps: deps}, buildDir)
+	data, err := metainfo.Encode(metainfo.Info{Metadata: value, Deps: deps}, buildDir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	archive := filepath.Join(t.TempDir(), "artifact"+suffix)
-	if err := archiver.Pack(sourceDir, archive, data); err != nil {
+	if err := pack(sourceDir, archive, data); err != nil {
 		t.Fatal(err)
 	}
 	body, err := os.ReadFile(archive)
@@ -776,25 +811,17 @@ func assertInstallFile(t *testing.T, name, want string) {
 	}
 }
 
-func assertInstallCache(t *testing.T, workspaceDir, modPath, version, matrixStr, wantMetadata string) {
+func assertInstallMetadata(t *testing.T, dir, want string) {
 	t.Helper()
-	data, err := os.ReadFile(filepath.Join(workspaceDir, filepath.FromSlash(modPath), ".cache.json"))
+	data, err := os.ReadFile(filepath.Join(dir, metainfo.File))
 	if err != nil {
 		t.Fatal(err)
 	}
-	var cached struct {
-		Cache map[string]struct {
-			Metadata string `json:"metadata"`
-		} `json:"cache"`
-	}
-	if err := json.Unmarshal(data, &cached); err != nil {
+	info, err := metainfo.Decode(data, dir)
+	if err != nil {
 		t.Fatal(err)
 	}
-	entry, ok := cached.Cache[version+"-"+matrixStr]
-	if !ok {
-		t.Fatalf("cache entry %q is missing", version+"-"+matrixStr)
-	}
-	if entry.Metadata != wantMetadata {
-		t.Fatalf("cache metadata = %q, want %q", entry.Metadata, wantMetadata)
+	if info.Metadata != want {
+		t.Fatalf("installed metadata = %q, want %q", info.Metadata, want)
 	}
 }

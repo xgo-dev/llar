@@ -9,10 +9,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/goplus/llar/internal/metainfo"
 	"github.com/goplus/llar/mod/module"
 	"github.com/goplus/llar/x/modules"
 	classfile "github.com/goplus/llar/x/runtime/formula"
-	"github.com/goplus/llar/x/vcs"
 )
 
 // ---------------------------------------------------------------------------
@@ -22,11 +22,11 @@ import (
 // TestE2E_ReadSourceFile verifies that a formula can read files from the
 // formula store via proj.readFile during onBuild.
 func TestE2E_ReadSourceFile(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
 	main := module.Version{Path: "test/readcfg", Version: "1.0.0"}
-	results, _ := loadAndBuild(t, b, store, main)
+	results := loadAndBuild(t, b, moduleFS, main, false)
 
 	if len(results) != 1 {
 		t.Fatalf("got %d results, want 1", len(results))
@@ -42,18 +42,18 @@ func TestE2E_ReadSourceFile(t *testing.T) {
 // test/depresult depends on test/liba. Its onBuild reads liba's result
 // and combines it: liba_metadata + " -lDR".
 func TestE2E_DepResultInjection(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
 	main := module.Version{Path: "test/depresult", Version: "1.0.0"}
-	results, mods := loadAndBuild(t, b, store, main)
+	results := loadAndBuild(t, b, moduleFS, main, false)
 
 	// Should have 2 results: liba + depresult
 	if len(results) != 2 {
 		t.Fatalf("got %d results, want 2", len(results))
 	}
 
-	r, ok := findResult(results, b, mods, "test/depresult")
+	r, ok := findResult(results, "test/depresult")
 	if !ok {
 		t.Fatal("missing result for test/depresult")
 	}
@@ -63,7 +63,7 @@ func TestE2E_DepResultInjection(t *testing.T) {
 	}
 
 	// Verify liba was also built
-	libaR, ok := findResult(results, b, mods, "test/liba")
+	libaR, ok := findResult(results, "test/liba")
 	if !ok {
 		t.Fatal("missing result for test/liba")
 	}
@@ -77,11 +77,11 @@ func TestE2E_DepResultInjection(t *testing.T) {
 // test/libb also depends on test/liba.
 // So the graph is: diamond -> liba, diamond -> libb -> liba.
 func TestE2E_DiamondDeps(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
 	main := module.Version{Path: "test/diamond", Version: "1.0.0"}
-	results, mods := loadAndBuild(t, b, store, main)
+	results := loadAndBuild(t, b, moduleFS, main, false)
 
 	// Should have 3 results: liba, libb, diamond
 	if len(results) != 3 {
@@ -95,7 +95,7 @@ func TestE2E_DiamondDeps(t *testing.T) {
 		"test/diamond": "-lDiamond",
 	}
 	for path, want := range wantMeta {
-		r, ok := findResult(results, b, mods, path)
+		r, ok := findResult(results, path)
 		if !ok {
 			t.Errorf("missing result for %s", path)
 			continue
@@ -109,7 +109,7 @@ func TestE2E_DiamondDeps(t *testing.T) {
 // TestE2E_MatrixVariation verifies that building the same module with
 // different matrices produces separate cached results and install dirs.
 func TestE2E_MatrixVariation(t *testing.T) {
-	store := setupTestStore(t)
+	moduleFS := setupModuleFS(t)
 	wsDir := t.TempDir()
 
 	matrices := []classfile.Matrix{
@@ -122,12 +122,11 @@ func TestE2E_MatrixVariation(t *testing.T) {
 	}
 
 	for _, matrix := range matrices {
-		b := setupBuilder(t, store, matrix)
+		b := setupBuilder(t, matrix)
 		b.workspaceDir = wsDir // shared workspace
-		b.cache = &localCache{workspaceDir: wsDir}
 
 		main := module.Version{Path: "test/ctxcheck", Version: "1.0.0"}
-		results, _ := loadAndBuild(t, b, store, main)
+		results := loadAndBuild(t, b, moduleFS, main, false)
 
 		if results[0].Metadata != "-lctxcheck" {
 			t.Errorf("matrix=%q: metadata = %q, want %q", matrix.Combinations()[0], results[0].Metadata, "-lctxcheck")
@@ -147,24 +146,23 @@ func TestE2E_MatrixVariation(t *testing.T) {
 // TestE2E_CacheAcrossRebuilds verifies that a second build of the same
 // module returns cached results without re-executing the formula.
 func TestE2E_CacheAcrossRebuilds(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
 	main := module.Version{Path: "test/liba", Version: "1.0.0"}
 
 	// First build
-	results1, _ := loadAndBuild(t, b, store, main)
+	results1 := loadAndBuild(t, b, moduleFS, main, false)
 
 	// Verify cache file exists
-	cacheDir, _ := b.cacheDir("test/liba")
-	cachePath := filepath.Join(cacheDir, cacheFile)
+	cachePath := filepath.Join(results1[0].OutputDir, metainfo.File)
 	info1, err := os.Stat(cachePath)
 	if err != nil {
 		t.Fatalf("cache not written after first build: %v", err)
 	}
 
 	// Second build (should hit cache)
-	results2, _ := loadAndBuild(t, b, store, main)
+	results2 := loadAndBuild(t, b, moduleFS, main, false)
 
 	if results1[0].Metadata != results2[0].Metadata {
 		t.Errorf("rebuild metadata changed: %q → %q", results1[0].Metadata, results2[0].Metadata)
@@ -183,48 +181,50 @@ func TestE2E_CacheAcrossRebuilds(t *testing.T) {
 // TestE2E_ErrorInChain verifies that when a dependency in a chain fails,
 // the entire build fails and no downstream modules are built.
 func TestE2E_ErrorInChain(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
 	// errmod fails during onBuild
 	main := module.Version{Path: "test/errmod", Version: "1.0.0"}
 	ctx := context.Background()
-	mods, err := modules.Load(ctx, main, modules.Options{FormulaStore: store})
+	mods, err := modules.Load(ctx, main, modules.Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("modules.Load() failed: %v", err)
 	}
 
-	_, err = b.Build(ctx, mods)
+	_, err = buildModules(ctx, b, mods, false)
 	if err == nil {
 		t.Fatal("Build(errmod) should fail")
 	}
 
-	// errmod's cache should NOT be written
-	_, cacheErr := b.loadCache("test/errmod")
-	if cacheErr == nil {
-		t.Error("cache should not exist for failed build")
+	dir, err := b.installDir(main.Path, main.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, metainfo.File)); !os.IsNotExist(err) {
+		t.Errorf("metadata after failed build: %v, want no file", err)
 	}
 }
 
 // TestE2E_RebuildAfterCacheClear verifies that clearing the cache forces
 // a full rebuild that produces the same results.
 func TestE2E_RebuildAfterCacheClear(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
 	main := module.Version{Path: "test/liba", Version: "1.0.0"}
 
 	// First build
-	results1, _ := loadAndBuild(t, b, store, main)
+	results1 := loadAndBuild(t, b, moduleFS, main, false)
 
-	// Clear the cache
-	cacheDir, _ := b.cacheDir("test/liba")
-	os.RemoveAll(cacheDir)
+	if err := os.Remove(filepath.Join(results1[0].OutputDir, metainfo.File)); err != nil {
+		t.Fatal(err)
+	}
 
 	// Rebuild
-	results2, _ := loadAndBuild(t, b, store, main)
+	results2 := loadAndBuild(t, b, moduleFS, main, false)
 
-	if results1[0].Metadata != results2[0].Metadata {
+	if results1[0].Metadata != moduleInfo(t, results2[0].OutputDir).Metadata {
 		t.Errorf("metadata changed after cache clear: %q → %q",
 			results1[0].Metadata, results2[0].Metadata)
 	}
@@ -236,17 +236,16 @@ func TestE2E_RebuildAfterCacheClear(t *testing.T) {
 
 // TestE2E_OnTest_SucceedsAndRuns verifies the full DSL path for onTest:
 // the formula's `onTest` block is parsed via the xgo classfile mechanism,
-// Formula.OnTest is populated by the loader, and Builder.Build invokes it
+// Formula.OnTest is populated by the loader, and builder.build invokes it
 // when RunTest is true. The formula's onTest body writes a marker file into
 // ctx.outputDir(), so a passing test proves both that onTest actually ran and
 // that the build Context is wired correctly into the interpreted callback.
 func TestE2E_OnTest_SucceedsAndRuns(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
-	b.runTest = true
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
 	main := module.Version{Path: "test/testhook", Version: "1.0.0"}
-	results, _ := loadAndBuild(t, b, store, main)
+	results := loadAndBuild(t, b, moduleFS, main, true)
 
 	if len(results) != 1 {
 		t.Fatalf("got %d results, want 1", len(results))
@@ -269,18 +268,17 @@ func TestE2E_OnTest_SucceedsAndRuns(t *testing.T) {
 // a formula's onTest block flow through Build() and arrive with the
 // expected "onTest failed for <path>@<version>" wrapping.
 func TestE2E_OnTest_FailureSurfaces(t *testing.T) {
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
-	b.runTest = true
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
 	main := module.Version{Path: "test/testfail", Version: "1.0.0"}
 	ctx := context.Background()
-	mods, err := modules.Load(ctx, main, modules.Options{FormulaStore: store})
+	mods, err := modules.Load(ctx, main, modules.Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("modules.Load() failed: %v", err)
 	}
 
-	_, err = b.Build(ctx, mods)
+	_, err = buildModules(ctx, b, mods, true)
 	if err == nil {
 		t.Fatal("Build() error = nil, want onTest failure")
 	}
@@ -307,28 +305,23 @@ func TestE2E_RealZlibBuild(t *testing.T) {
 		t.Skip("git not found, skipping real build test")
 	}
 
-	store := setupTestStore(t)
+	moduleFS := setupModuleFS(t)
 	matrix := matrixForTest(runtime.GOARCH, runtime.GOOS)
 	workspaceDir := t.TempDir()
 
-	b := &Builder{
-		store:        store,
-		targetMatrix: matrix,
-		workspaceDir: workspaceDir,
-		cache:        &localCache{workspaceDir: workspaceDir},
-		newRepo: func(repoPath string) (vcs.Repo, error) {
-			return vcs.NewRepo(repoPath)
-		},
+	b, err := NewBuilder(Options{TargetMatrix: matrix, WorkspaceDir: workspaceDir})
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	main := module.Version{Path: "madler/zlib", Version: "v1.3.1"}
 	ctx := context.Background()
-	mods, err := modules.Load(ctx, main, modules.Options{FormulaStore: store})
+	mods, err := modules.Load(ctx, main, modules.Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("modules.Load() failed: %v", err)
 	}
 
-	results, err := b.Build(ctx, mods)
+	results, err := buildModules(ctx, b, mods, false)
 	if err != nil {
 		t.Fatalf("Build() failed: %v", err)
 	}
@@ -397,23 +390,20 @@ func TestE2E_RealLibpngVersionComparison(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			store := setupTestStore(t)
+			moduleFS := setupModuleFS(t)
 			matrix := matrixForTest(runtime.GOARCH, runtime.GOOS)
 			matrix.Options = map[string][]string{"zlib-compare": {tt.name}}
 			workspaceDir := t.TempDir()
-			b := &Builder{
-				store:        store,
-				targetMatrix: matrix,
-				workspaceDir: workspaceDir,
-				cache:        &localCache{workspaceDir: workspaceDir},
-				newRepo:      vcs.NewRepo,
+			b, err := NewBuilder(Options{TargetMatrix: matrix, WorkspaceDir: workspaceDir})
+			if err != nil {
+				t.Fatal(err)
 			}
 
 			main := module.Version{Path: "pnggroup/libpng", Version: "v1.6.47"}
 			ctx := context.Background()
 			mods, err := modules.Load(ctx, main, modules.Options{
-				FormulaStore: store,
-				Matrix:       matrix,
+				ModuleFS: moduleFS,
+				Matrix:   matrix,
 			})
 			if err != nil {
 				t.Fatalf("modules.Load() failed: %v", err)
@@ -435,21 +425,21 @@ func TestE2E_RealLibpngVersionComparison(t *testing.T) {
 				t.Fatalf("MVS selected %q from %q and %q, want %q", zlibMod.Version, tt.left, tt.right, tt.want)
 			}
 
-			results, err := b.Build(ctx, mods)
+			results, err := buildModules(ctx, b, mods, false)
 			if err != nil {
 				t.Fatalf("Build() failed: %v", err)
 			}
 			if len(results) != 2 {
 				t.Fatalf("got %d results, want 2", len(results))
 			}
-			zlibResult, ok := findResult(results, b, mods, "madler/zlib")
+			zlibResult, ok := findResult(results, "madler/zlib")
 			if !ok {
 				t.Fatal("missing zlib build result")
 			}
 			if zlibResult.Metadata != "-lz" {
 				t.Fatalf("zlib metadata = %q, want %q", zlibResult.Metadata, "-lz")
 			}
-			pngResult, ok := findResult(results, b, mods, "pnggroup/libpng")
+			pngResult, ok := findResult(results, "pnggroup/libpng")
 			if !ok {
 				t.Fatal("missing libpng build result")
 			}
@@ -482,23 +472,18 @@ func TestE2E_RealLibpngBuild(t *testing.T) {
 		t.Skip("git not found, skipping real build test")
 	}
 
-	store := setupTestStore(t)
+	moduleFS := setupModuleFS(t)
 	matrix := matrixForTest(runtime.GOARCH, runtime.GOOS)
 	workspaceDir := t.TempDir()
 
-	b := &Builder{
-		store:        store,
-		targetMatrix: matrix,
-		workspaceDir: workspaceDir,
-		cache:        &localCache{workspaceDir: workspaceDir},
-		newRepo: func(repoPath string) (vcs.Repo, error) {
-			return vcs.NewRepo(repoPath)
-		},
+	b, err := NewBuilder(Options{TargetMatrix: matrix, WorkspaceDir: workspaceDir})
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	main := module.Version{Path: "pnggroup/libpng", Version: "v1.6.47"}
 	ctx := context.Background()
-	mods, err := modules.Load(ctx, main, modules.Options{FormulaStore: store})
+	mods, err := modules.Load(ctx, main, modules.Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("modules.Load() failed: %v", err)
 	}
@@ -508,7 +493,7 @@ func TestE2E_RealLibpngBuild(t *testing.T) {
 		t.Fatalf("got %d modules, want 2", len(mods))
 	}
 
-	results, err := b.Build(ctx, mods)
+	results, err := buildModules(ctx, b, mods, false)
 	if err != nil {
 		t.Fatalf("Build() failed: %v", err)
 	}
@@ -518,7 +503,7 @@ func TestE2E_RealLibpngBuild(t *testing.T) {
 	}
 
 	// Verify zlib was built (first in order)
-	zlibR, ok := findResult(results, b, mods, "madler/zlib")
+	zlibR, ok := findResult(results, "madler/zlib")
 	if !ok {
 		t.Fatal("missing result for madler/zlib")
 	}
@@ -527,7 +512,7 @@ func TestE2E_RealLibpngBuild(t *testing.T) {
 	}
 
 	// Verify libpng was built
-	pngR, ok := findResult(results, b, mods, "pnggroup/libpng")
+	pngR, ok := findResult(results, "pnggroup/libpng")
 	if !ok {
 		t.Fatal("missing result for pnggroup/libpng")
 	}
@@ -580,23 +565,18 @@ func TestE2E_RealFreetypeBuild(t *testing.T) {
 		}
 	}
 
-	store := setupTestStore(t)
+	moduleFS := setupModuleFS(t)
 	matrix := matrixForTest(runtime.GOARCH, runtime.GOOS)
 	workspaceDir := t.TempDir()
 
-	b := &Builder{
-		store:        store,
-		targetMatrix: matrix,
-		workspaceDir: workspaceDir,
-		cache:        &localCache{workspaceDir: workspaceDir},
-		newRepo: func(repoPath string) (vcs.Repo, error) {
-			return vcs.NewRepo(repoPath)
-		},
+	b, err := NewBuilder(Options{TargetMatrix: matrix, WorkspaceDir: workspaceDir})
+	if err != nil {
+		t.Fatal(err)
 	}
 
 	main := module.Version{Path: "freetype/freetype", Version: "VER-2-13-3"}
 	ctx := context.Background()
-	mods, err := modules.Load(ctx, main, modules.Options{FormulaStore: store})
+	mods, err := modules.Load(ctx, main, modules.Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("modules.Load() failed: %v", err)
 	}
@@ -607,7 +587,7 @@ func TestE2E_RealFreetypeBuild(t *testing.T) {
 	}
 	t.Logf("resolved modules: %v", mods)
 
-	results, err := b.Build(ctx, mods)
+	results, err := buildModules(ctx, b, mods, false)
 	if err != nil {
 		t.Fatalf("Build() failed: %v", err)
 	}
@@ -617,7 +597,7 @@ func TestE2E_RealFreetypeBuild(t *testing.T) {
 	}
 
 	// Verify freetype metadata from pkg-config contains -lfreetype
-	ftR, ok := findResult(results, b, mods, "freetype/freetype")
+	ftR, ok := findResult(results, "freetype/freetype")
 	if !ok {
 		t.Fatal("missing result for freetype/freetype")
 	}
@@ -688,12 +668,11 @@ func TestE2E_OnTest_RealCMakeBuild(t *testing.T) {
 		return
 	}
 
-	store := setupTestStore(t)
-	b := setupBuilder(t, store, matrixForTest("amd64", "linux"))
-	b.runTest = true
+	moduleFS := setupModuleFS(t)
+	b := setupBuilder(t, matrixForTest("amd64", "linux"))
 
 	main := module.Version{Path: "test/cmaketest", Version: "1.0.0"}
-	results, _ := loadAndBuild(t, b, store, main)
+	results := loadAndBuild(t, b, moduleFS, main, true)
 
 	if len(results) != 1 {
 		t.Fatalf("got %d results, want 1", len(results))
@@ -756,22 +735,20 @@ func TestE2E_OnTest_RealCMakeBuild_ReusesCacheOnTestRerun(t *testing.T) {
 		return
 	}
 
-	store := setupTestStore(t)
+	moduleFS := setupModuleFS(t)
 	wsDir := t.TempDir()
 
 	main := module.Version{Path: "test/cmaketest", Version: "1.0.0"}
 
 	// Phase 1: populate cache with a plain (non-test) build.
-	b1 := setupBuilder(t, store, matrixForTest("amd64", "linux"))
+	b1 := setupBuilder(t, matrixForTest("amd64", "linux"))
 	b1.workspaceDir = wsDir
-	b1.cache = &localCache{workspaceDir: wsDir}
-	results1, _ := loadAndBuild(t, b1, store, main)
+	results1 := loadAndBuild(t, b1, moduleFS, main, false)
 	if results1[0].Metadata != "-lcmtadd" {
 		t.Fatalf("phase1 metadata = %q, want %q", results1[0].Metadata, "-lcmtadd")
 	}
 
-	cacheDir, _ := b1.cacheDir("test/cmaketest")
-	cachePath := filepath.Join(cacheDir, cacheFile)
+	cachePath := filepath.Join(results1[0].OutputDir, metainfo.File)
 	cacheInfoBefore, err := os.Stat(cachePath)
 	if err != nil {
 		t.Fatalf("phase1 cache not written: %v", err)
@@ -786,11 +763,9 @@ func TestE2E_OnTest_RealCMakeBuild_ReusesCacheOnTestRerun(t *testing.T) {
 	// Phase 2: same workspace, runTest=true. Expected behaviour (per the
 	// refactor): cache hit so onBuild is skipped, but onTest still runs
 	// against the cached artifacts and writes the stamp.
-	b2 := setupBuilder(t, store, matrixForTest("amd64", "linux"))
+	b2 := setupBuilder(t, matrixForTest("amd64", "linux"))
 	b2.workspaceDir = wsDir
-	b2.cache = &localCache{workspaceDir: wsDir}
-	b2.runTest = true
-	results2, _ := loadAndBuild(t, b2, store, main)
+	results2 := loadAndBuild(t, b2, moduleFS, main, true)
 
 	if results2[0].Metadata != "-lcmtadd" {
 		t.Errorf("phase2 metadata = %q, want %q", results2[0].Metadata, "-lcmtadd")

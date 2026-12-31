@@ -1,4 +1,4 @@
-package internal
+package main
 
 import (
 	"bytes"
@@ -7,8 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/goplus/llar/internal/artifact/archiver"
-	"github.com/goplus/llar/internal/metadata"
+	"github.com/goplus/llar/internal/metainfo"
 	"github.com/goplus/llar/mod/module"
 )
 
@@ -52,13 +51,10 @@ func TestWriteModuleOutputArchiveIncludesDependencies(t *testing.T) {
 		t.Fatalf("writeModuleOutput() error = %v", err)
 	}
 
-	metadataBytes, err := archiver.Unpack(dest, t.TempDir())
+	metadataBytes := readTarGz(t, dest)[metainfo.File]
+	info, err := metainfo.Decode(metadataBytes, source)
 	if err != nil {
-		t.Fatalf("archiver.Unpack() error = %v", err)
-	}
-	info, err := metadata.Decode(metadataBytes, source)
-	if err != nil {
-		t.Fatalf("metadata.Decode() error = %v", err)
+		t.Fatalf("metainfo.Decode() error = %v", err)
 	}
 	if len(info.Deps) != 1 || info.Deps[0] != (module.Version{Path: "test/dep", Version: "v1.2.3"}) {
 		t.Fatalf("metadata deps = %+v, want test/dep@v1.2.3", info.Deps)

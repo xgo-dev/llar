@@ -1,4 +1,4 @@
-package internal
+package main
 
 import (
 	"archive/zip"
@@ -8,22 +8,24 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
-	"time"
 
-	"github.com/goplus/llar/x/formula/repo"
+	"github.com/goplus/llar/internal/metainfo"
+	"github.com/goplus/llar/mod/module"
 	"github.com/goplus/llar/x/runtime/formula"
 	"github.com/goplus/llar/x/vcs"
 )
 
 func TestParseModuleArg(t *testing.T) {
 	// parseModuleArg only parses CLI shape (local detection + @version split).
-	// Pattern filtering (e.g. wildcard/escape checks) is covered in modlocal tests.
+	// Pattern filtering (e.g. wildcard/escape checks) is covered in local_test.go.
 	tests := []struct {
 		arg         string
 		wantPattern string
@@ -119,13 +121,13 @@ func TestParseModuleArg_InvalidDotVersion(t *testing.T) {
 }
 
 func TestRunMakeReturnsParseErrorBeforeStore(t *testing.T) {
-	origStore := newRemoteStore
+	origStore := newFormulaSource
 	storeCalled := false
-	newRemoteStore = func() (repo.Store, error) {
+	newFormulaSource = func() (*formulaSource, error) {
 		storeCalled = true
 		return nil, fmt.Errorf("unexpected store call")
 	}
-	defer func() { newRemoteStore = origStore }()
+	defer func() { newFormulaSource = origStore }()
 
 	err := runMake(makeCmd, []string{".@latest"})
 	if err == nil {
@@ -135,7 +137,7 @@ func TestRunMakeReturnsParseErrorBeforeStore(t *testing.T) {
 		t.Fatalf("runMake error = %v, want invalid local pattern", err)
 	}
 	if storeCalled {
-		t.Fatal("newRemoteStore called after parse error")
+		t.Fatal("newFormulaSource called after parse error")
 	}
 }
 
@@ -144,13 +146,13 @@ func TestRunMakeReturnsMatrixErrorBeforeStore(t *testing.T) {
 	os.Args = []string{"llar", "make", "owner/repo@v1.0.0", "--os"}
 	defer func() { os.Args = origArgs }()
 
-	origStore := newRemoteStore
+	origStore := newFormulaSource
 	storeCalled := false
-	newRemoteStore = func() (repo.Store, error) {
+	newFormulaSource = func() (*formulaSource, error) {
 		storeCalled = true
 		return nil, fmt.Errorf("unexpected store call")
 	}
-	defer func() { newRemoteStore = origStore }()
+	defer func() { newFormulaSource = origStore }()
 
 	err := runMake(makeCmd, []string{"owner/repo@v1.0.0"})
 	if err == nil {
@@ -160,7 +162,7 @@ func TestRunMakeReturnsMatrixErrorBeforeStore(t *testing.T) {
 		t.Fatalf("runMake error = %v, want missing matrix value", err)
 	}
 	if storeCalled {
-		t.Fatal("newRemoteStore called after matrix error")
+		t.Fatal("newFormulaSource called after matrix error")
 	}
 }
 
@@ -198,14 +200,14 @@ func TestBuildModuleRejectsCrossTargetMake(t *testing.T) {
 	}
 }
 
-func TestNewRemoteStore(t *testing.T) {
+func TestNewFormulaSource(t *testing.T) {
 	isolatedWorkspaceDir(t)
-	store, err := newRemoteStore()
+	store, err := newFormulaSource()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if store == nil {
-		t.Fatal("newRemoteStore() returned nil")
+		t.Fatal("newFormulaSource() returned nil")
 	}
 }
 
@@ -451,14 +453,13 @@ func TestMakeLocal_RealDemoWithRemoteZlibDep(t *testing.T) {
 	}
 }
 
-// TestBuildModule_WorkspaceDirError covers the failure to resolve the local
-// workspace that both the caches and the builder are injected with.
+// TestBuildModule_WorkspaceDirError covers failure to resolve the default workspace.
 func TestBuildModule_WorkspaceDirError(t *testing.T) {
 	formulaDir := setupLocalFormulas(t)
-	store := repo.NewOverlayStore(
-		repo.New(formulaDir, &noopVCSRepo{}),
-		map[string]string{"test/liba": filepath.Join(formulaDir, "test", "liba")},
-	)
+	store := &formulaSource{
+		dir: formulaDir, repo: &noopVCSRepo{},
+		locals: map[string]string{"test/liba": filepath.Join(formulaDir, "test", "liba")},
+	}
 
 	home := filepath.Join(t.TempDir(), "home")
 	if err := os.WriteFile(home, []byte("not a directory"), 0o644); err != nil {
@@ -539,11 +540,25 @@ func (m *noopVCSRepo) Refs() vcs.Refs                                           
 func (m *noopVCSRepo) At(ref, localDir string) fs.FS                              { return nil }
 func (m *noopVCSRepo) Sync(ctx context.Context, ref, path, localDir string) error { return nil }
 
-func withMockRemoteStore(t *testing.T, store repo.Store) {
+// Keep source-build fixtures offline without intercepting local install servers.
+func offlineBuilds(t *testing.T) {
 	t.Helper()
-	orig := newRemoteStore
-	newRemoteStore = func() (repo.Store, error) { return store, nil }
-	t.Cleanup(func() { newRemoteStore = orig })
+	previous := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "llarpackages.xgo.dev" {
+			return nil, fmt.Errorf("offline")
+		}
+		return http.DefaultTransport.RoundTrip(r)
+	})}
+	t.Cleanup(func() { http.DefaultClient = previous })
+}
+
+func withMockFormulaSource(t *testing.T, store *formulaSource) {
+	t.Helper()
+	offlineBuilds(t)
+	orig := newFormulaSource
+	newFormulaSource = func() (*formulaSource, error) { return store, nil }
+	t.Cleanup(func() { newFormulaSource = orig })
 }
 
 // testdataFormulasDir returns the absolute path to testdata/formulas,
@@ -581,42 +596,20 @@ func computeMatrixStr() string {
 	return matrix.Combinations()[0]
 }
 
-// prepopulateCache writes a build cache entry so builder.Build returns
-// from cache without network access. Also creates the install dir with
-// a dummy lib/liba.a file for output packaging verification.
-func prepopulateCache(t *testing.T, workspaceDir, modPath, version, matrixStr, metadata string) {
+func prepopulateArtifact(t *testing.T, workspaceDir, modPath, version, matrixStr, metadata string, deps ...module.Version) {
 	t.Helper()
-
-	escaped := filepath.FromSlash(modPath)
-
-	// Write .cache.json
-	cacheDir := filepath.Join(workspaceDir, escaped)
-	if err := os.MkdirAll(cacheDir, 0755); err != nil {
-		t.Fatalf("create cache dir: %v", err)
-	}
-	type buildEntry struct {
-		Metadata  string    `json:"metadata"`
-		BuildTime time.Time `json:"build_time"`
-	}
-	type buildCache struct {
-		Cache map[string]*buildEntry `json:"cache"`
-	}
-	cache := buildCache{Cache: map[string]*buildEntry{
-		version + "-" + matrixStr: {
-			Metadata:  metadata,
-			BuildTime: time.Now(),
-		},
-	}}
-	data, err := json.MarshalIndent(cache, "", "  ")
+	installDir := filepath.Join(workspaceDir, fmt.Sprintf("%s@%s-%s", filepath.FromSlash(modPath), version, matrixStr))
+	data, err := metainfo.Encode(metainfo.Info{Metadata: metadata, Deps: deps}, installDir)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cacheDir, ".cache.json"), data, 0644); err != nil {
+	name := filepath.Join(installDir, metainfo.File)
+	if err := os.MkdirAll(filepath.Dir(name), 0o755); err != nil {
 		t.Fatal(err)
 	}
-
-	// Create install dir with a dummy file for output packaging.
-	installDir := filepath.Join(workspaceDir, fmt.Sprintf("%s@%s-%s", escaped, version, matrixStr))
+	if err := os.WriteFile(name, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.MkdirAll(filepath.Join(installDir, "lib"), 0755); err != nil {
 		t.Fatal(err)
 	}
@@ -642,24 +635,148 @@ func isolatedWorkspaceDir(t *testing.T) string {
 }
 
 func TestMake_RemoteStoreError(t *testing.T) {
-	orig := newRemoteStore
-	newRemoteStore = func() (repo.Store, error) {
+	orig := newFormulaSource
+	newFormulaSource = func() (*formulaSource, error) {
 		return nil, fmt.Errorf("mock store creation failed")
 	}
-	defer func() { newRemoteStore = orig }()
+	defer func() { newFormulaSource = orig }()
 
 	_, err := runMakeCmd(t, "owner/repo@v1.0.0")
 	if err == nil {
-		t.Fatal("expected error when newRemoteStore fails")
+		t.Fatal("expected error when newFormulaSource fails")
 	}
 	if got := err.Error(); got != "mock store creation failed" {
 		t.Errorf("error = %q, want %q", got, "mock store creation failed")
 	}
 }
 
+func TestBuildRestoresPublishedArtifacts(t *testing.T) {
+	for _, cmd := range []struct {
+		name string
+		run  func(*testing.T, ...string) (string, error)
+	}{
+		{"make", runMakeCmd},
+		{"test", runTestCmd},
+	} {
+		t.Run(cmd.name, func(t *testing.T) {
+			workspace := isolatedWorkspaceDir(t)
+			withMockFormulaSource(t, &formulaSource{dir: setupLocalFormulas(t), repo: &noopVCSRepo{}})
+			matrix := computeMatrixStr()
+			root := "/test/jsonroot/1.0.0/" + matrix + ".tar.gz"
+			dep := "/test/jsondep/1.2.3/" + matrix + ".tar.gz"
+			archives := map[string][]byte{
+				root: makeInstallArtifact(t, ".tar.gz", "include/root.h", "root", "/build/root", "-lpublished",
+					[]module.Version{{Path: "test/jsondep", Version: "1.2.3"}}),
+				dep: makeInstallArtifact(t, ".tar.gz", "include/dep.h", "dep", "/build/dep", "-lpublisheddep", nil),
+			}
+			requests := make(map[string]int)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests[r.URL.Path]++
+				body, ok := archives[r.URL.Path]
+				if !ok {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write(body)
+			}))
+			defer server.Close()
+			redirectDefaultHTTPClient(t, server)
+
+			for range 2 {
+				out, err := cmd.run(t, "test/jsonroot@1.0.0")
+				if err != nil || strings.TrimSpace(out) != "-lpublished" {
+					t.Fatalf("%s = %q, %v, want published root", cmd.name, out, err)
+				}
+			}
+			if len(requests) != 2 || requests[root] != 1 || requests[dep] != 1 {
+				t.Fatalf("requests = %v, want one per module", requests)
+			}
+			assertInstallFile(t, filepath.Join(workspace, "test/jsonroot@1.0.0-"+matrix, "include/root.h"), "root")
+			assertInstallFile(t, filepath.Join(workspace, "test/jsondep@1.2.3-"+matrix, "include/dep.h"), "dep")
+		})
+	}
+}
+
+func TestMakePublishedArtifactOutput(t *testing.T) {
+	workspace := isolatedWorkspaceDir(t)
+	withMockFormulaSource(t, &formulaSource{dir: setupLocalFormulas(t), repo: &noopVCSRepo{}})
+	body := makeInstallArtifact(t, ".tar.gz", "include/a.h", "published", "/build", "-lpublished", nil)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/test/liba/1.0.0/"+computeMatrixStr()+"|ON.tar.gz" {
+			t.Errorf("unexpected request %s", r.URL)
+		}
+		_, _ = w.Write(body)
+	}))
+	defer server.Close()
+	redirectDefaultHTTPClient(t, server)
+
+	dest := filepath.Join(t.TempDir(), "out")
+	_, err := runMakeCmd(t, "-o", dest, "--os", runtime.GOOS, "--arch", runtime.GOARCH, "--option", "shared=ON", "test/liba@1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertInstallFile(t, filepath.Join(dest, "include/a.h"), "published")
+	if _, err := os.Stat(filepath.Join(workspace, "test/liba@1.0.0-"+computeMatrixStr()+"|ON")); !os.IsNotExist(err) {
+		t.Fatalf("make -o wrote to the default workspace: %v", err)
+	}
+}
+
+func TestMakeArtifactFallback(t *testing.T) {
+	for _, tt := range []struct {
+		name                   string
+		custom, stale, corrupt bool
+	}{
+		{name: "missing"},
+		{name: "custom require", custom: true},
+		{name: "stale dependencies", stale: true},
+		{name: "corrupt archive", corrupt: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			setupLocalLiba(t)
+			var body []byte
+			if tt.stale {
+				body = makeInstallArtifact(t, ".tar.gz", "include/a.h", "old", "/build", "-lold",
+					[]module.Version{{Path: "test/olddep", Version: "1.0.0"}})
+			}
+			if tt.corrupt {
+				body = []byte("corrupt archive")
+			}
+			requests := 0
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				if body == nil {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write(body)
+			}))
+			defer server.Close()
+			redirectDefaultHTTPClient(t, server)
+
+			args := []string{"./@1.0.0"}
+			if tt.custom {
+				args = append(args, "--os", runtime.GOOS, "--arch", runtime.GOARCH, "--require", "debug=true")
+			}
+			out, err := runMakeCmd(t, args...)
+			if tt.custom && requests != 0 || !tt.custom && requests != 1 {
+				t.Fatalf("unexpected download count %d", requests)
+			}
+			if tt.corrupt {
+				if err == nil || !strings.Contains(err.Error(), "install artifact test/liba@1.0.0") {
+					t.Fatalf("make = %q, %v, want archive error", out, err)
+				}
+				return
+			}
+			if err != nil || strings.TrimSpace(out) != "-lA" {
+				t.Fatalf("make = %q, %v, want locally built -lA", out, err)
+			}
+		})
+	}
+}
+
 func TestMakeLocal_BuildSuccess(t *testing.T) {
 	formulaDir := setupLocalFormulas(t)
-	withMockRemoteStore(t, repo.New(formulaDir, &noopVCSRepo{}))
+	withMockFormulaSource(t, &formulaSource{dir: formulaDir, repo: &noopVCSRepo{}})
 
 	origDir, _ := os.Getwd()
 	os.Chdir(filepath.Join(formulaDir, "test", "liba"))
@@ -670,7 +787,7 @@ func TestMakeLocal_BuildSuccess(t *testing.T) {
 	matrixStr := computeMatrixStr()
 	installDir := filepath.Join(workspaceDir, fmt.Sprintf("test/liba@1.0.0-%s", matrixStr))
 	value := "-L" + filepath.Join(installDir, "lib") + " -lA"
-	prepopulateCache(t, workspaceDir, "test/liba", "1.0.0", matrixStr, value)
+	prepopulateArtifact(t, workspaceDir, "test/liba", "1.0.0", matrixStr, value)
 
 	out, err := runMakeCmd(t, "-v", "./@1.0.0")
 	if err != nil {
@@ -683,10 +800,8 @@ func TestMakeLocal_BuildSuccess(t *testing.T) {
 		t.Errorf("stdout = %q, want %q", got, value)
 	}
 
-	// Verify cache file still exists in workspace
-	cacheFile := filepath.Join(workspaceDir, "test", "liba", ".cache.json")
-	if _, err := os.Stat(cacheFile); err != nil {
-		t.Errorf("cache file should exist at %s: %v", cacheFile, err)
+	if _, err := os.Stat(filepath.Join(installDir, metainfo.File)); err != nil {
+		t.Fatalf("missing module metadata: %v", err)
 	}
 
 	// Verify install dir was used
@@ -702,7 +817,7 @@ func TestMakeLocal_BuildSuccess(t *testing.T) {
 
 func TestMakeLocal_JSONOutput(t *testing.T) {
 	formulaDir := setupLocalFormulas(t)
-	withMockRemoteStore(t, repo.New(formulaDir, &noopVCSRepo{}))
+	withMockFormulaSource(t, &formulaSource{dir: formulaDir, repo: &noopVCSRepo{}})
 
 	origDir, _ := os.Getwd()
 	os.Chdir(filepath.Join(formulaDir, "test", "jsonroot"))
@@ -710,8 +825,8 @@ func TestMakeLocal_JSONOutput(t *testing.T) {
 
 	workspaceDir := isolatedWorkspaceDir(t)
 	matrixStr := computeMatrixStr()
-	prepopulateCache(t, workspaceDir, "test/jsondep", "1.2.3", matrixStr, "-ljsondep")
-	prepopulateCache(t, workspaceDir, "test/jsonroot", "1.0.0", matrixStr, "-ljsonroot")
+	prepopulateArtifact(t, workspaceDir, "test/jsondep", "1.2.3", matrixStr, "-ljsondep")
+	prepopulateArtifact(t, workspaceDir, "test/jsonroot", "1.0.0", matrixStr, "-ljsonroot", module.Version{Path: "test/jsondep", Version: "1.2.3"})
 
 	out, err := runMakeCmd(t, "--json", "./@1.0.0")
 	if err != nil {
@@ -758,8 +873,9 @@ func TestMakeLocal_JSONOutput(t *testing.T) {
 }
 
 func TestBuildModuleReturnsOutputPackagingError(t *testing.T) {
+	offlineBuilds(t)
 	formulaDir := setupLocalFormulas(t)
-	store := repo.New(formulaDir, &noopVCSRepo{})
+	store := &formulaSource{dir: formulaDir, repo: &noopVCSRepo{}}
 
 	runGit := func(args ...string) {
 		t.Helper()
@@ -804,9 +920,10 @@ func TestBuildModuleReturnsOutputPackagingError(t *testing.T) {
 	}
 }
 
-func TestMakeLocal_VerboseWritesBuildOutputToStderr(t *testing.T) {
+func setupLocalLiba(t *testing.T) {
+	t.Helper()
 	formulaDir := setupLocalFormulas(t)
-	withMockRemoteStore(t, repo.New(formulaDir, &noopVCSRepo{}))
+	withMockFormulaSource(t, &formulaSource{dir: formulaDir, repo: &noopVCSRepo{}})
 
 	// Avoid a cache hit: OnBuild must run to test where its output goes.
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
@@ -851,7 +968,10 @@ func TestMakeLocal_VerboseWritesBuildOutputToStderr(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chdir(originalDir) })
+}
 
+func TestMakeLocal_VerboseWritesBuildOutputToStderr(t *testing.T) {
+	setupLocalLiba(t)
 	stdout, stderr, err := runMakeCmdStreams(t, "-v", "./@1.0.0")
 	if err != nil {
 		t.Fatal(err)
@@ -866,14 +986,14 @@ func TestMakeLocal_VerboseWritesBuildOutputToStderr(t *testing.T) {
 
 func TestBuildModule_SilentSuccess(t *testing.T) {
 	formulaDir := setupLocalFormulas(t)
-	store := repo.NewOverlayStore(
-		repo.New(formulaDir, &noopVCSRepo{}),
-		map[string]string{"test/liba": filepath.Join(formulaDir, "test", "liba")},
-	)
+	store := &formulaSource{
+		dir: formulaDir, repo: &noopVCSRepo{},
+		locals: map[string]string{"test/liba": filepath.Join(formulaDir, "test", "liba")},
+	}
 
 	workspaceDir := isolatedWorkspaceDir(t)
 	matrixStr := computeMatrixStr()
-	prepopulateCache(t, workspaceDir, "test/liba", "1.0.0", matrixStr, "-lA")
+	prepopulateArtifact(t, workspaceDir, "test/liba", "1.0.0", matrixStr, "-lA")
 
 	// Silent mode discards build output while preserving metadata stdout.
 	savedJSON := makeJSON
@@ -912,7 +1032,7 @@ func TestBuildModule_SilentSuccess(t *testing.T) {
 
 func TestMakeLocal_BuildSuccessOutputZip(t *testing.T) {
 	formulaDir := setupLocalFormulas(t)
-	withMockRemoteStore(t, repo.New(formulaDir, &noopVCSRepo{}))
+	withMockFormulaSource(t, &formulaSource{dir: formulaDir, repo: &noopVCSRepo{}})
 
 	origDir, _ := os.Getwd()
 	os.Chdir(filepath.Join(formulaDir, "test", "liba"))
@@ -938,7 +1058,7 @@ func TestMakeLocal_BuildSuccessOutputZip(t *testing.T) {
 
 func TestMakeLocal_DotPattern(t *testing.T) {
 	formulaDir := setupLocalFormulas(t)
-	withMockRemoteStore(t, repo.New(formulaDir, &noopVCSRepo{}))
+	withMockFormulaSource(t, &formulaSource{dir: formulaDir, repo: &noopVCSRepo{}})
 
 	origDir, _ := os.Getwd()
 	os.Chdir(filepath.Join(formulaDir, "test", "liba"))
@@ -957,7 +1077,7 @@ func TestMakeLocal_DotPattern(t *testing.T) {
 
 func TestMakeLocal_DotPatternNoVersion(t *testing.T) {
 	formulaDir := setupLocalFormulas(t)
-	withMockRemoteStore(t, repo.New(formulaDir, &noopVCSRepo{}))
+	withMockFormulaSource(t, &formulaSource{dir: formulaDir, repo: &noopVCSRepo{}})
 
 	origDir, _ := os.Getwd()
 	os.Chdir(filepath.Join(formulaDir, "test", "liba"))
@@ -976,7 +1096,7 @@ func TestMakeLocal_DotPatternNoVersion(t *testing.T) {
 
 func TestMakeLocal_ExplicitPath(t *testing.T) {
 	formulaDir := setupLocalFormulas(t)
-	withMockRemoteStore(t, repo.New(formulaDir, &noopVCSRepo{}))
+	withMockFormulaSource(t, &formulaSource{dir: formulaDir, repo: &noopVCSRepo{}})
 
 	origDir, _ := os.Getwd()
 	os.Chdir(formulaDir)
@@ -994,7 +1114,7 @@ func TestMakeLocal_ExplicitPath(t *testing.T) {
 
 func TestMakeLocal_AbsolutePath(t *testing.T) {
 	formulaDir := setupLocalFormulas(t)
-	withMockRemoteStore(t, repo.New(formulaDir, &noopVCSRepo{}))
+	withMockFormulaSource(t, &formulaSource{dir: formulaDir, repo: &noopVCSRepo{}})
 
 	origDir, _ := os.Getwd()
 	os.Chdir(formulaDir)
@@ -1018,7 +1138,7 @@ func TestMakeLocal_AbsolutePath(t *testing.T) {
 
 func TestMakeLocal_NotFound(t *testing.T) {
 	formulaDir := setupLocalFormulas(t)
-	withMockRemoteStore(t, repo.New(formulaDir, &noopVCSRepo{}))
+	withMockFormulaSource(t, &formulaSource{dir: formulaDir, repo: &noopVCSRepo{}})
 
 	origDir, _ := os.Getwd()
 	os.Chdir(formulaDir)

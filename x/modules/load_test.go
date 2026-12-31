@@ -9,11 +9,11 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/goplus/llar/mod/module"
 	"github.com/goplus/llar/x/formula"
-	"github.com/goplus/llar/x/formula/repo"
 	classfile "github.com/goplus/llar/x/runtime/formula"
 	"github.com/goplus/llar/x/vcs"
 )
@@ -47,14 +47,26 @@ func (r *pinnedRepo) Sync(ctx context.Context, _ string, path, localDir string) 
 	return r.Repo.Sync(ctx, r.ref, path, localDir)
 }
 
-// setupTestStore creates a repo.Store backed by a copy of testdataDir.
-func setupTestStore(t *testing.T, testdataDir string) repo.Store {
+// A test checkout is shared by concurrent dependency lookups, just as for the CLI.
+func testModuleFS(root string, repo vcs.Repo) func(context.Context, string) (fs.FS, error) {
+	var mu sync.Mutex
+	return func(ctx context.Context, modPath string) (fs.FS, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if err := repo.Sync(ctx, "", modPath, root); err != nil {
+			return nil, err
+		}
+		return fs.Sub(os.DirFS(root), modPath)
+	}
+}
+
+func setupModuleFS(t *testing.T, testdataDir string) func(context.Context, string) (fs.FS, error) {
 	t.Helper()
 	tmpDir := t.TempDir()
 	if err := os.CopyFS(tmpDir, os.DirFS(testdataDir)); err != nil {
 		t.Fatalf("failed to copy testdata: %v", err)
 	}
-	return repo.New(tmpDir, &mockVCSRepo{})
+	return testModuleFS(tmpDir, &mockVCSRepo{})
 }
 
 // loadTestFormula loads a formula from a local testdata directory.
@@ -334,11 +346,11 @@ func TestResolveDeps_WithOnRequire_CMakeListsNoCMakeFile(t *testing.T) {
 // =============================================
 
 func TestLoad_SingleModuleNoDeps(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
+	moduleFS := setupModuleFS(t, "testdata/load")
 	ctx := context.Background()
 	main := module.Version{Path: "towner/standalone", Version: "1.0.0"}
 
-	modules, err := Load(ctx, main, Options{FormulaStore: store})
+	modules, err := Load(ctx, main, Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
@@ -357,11 +369,11 @@ func TestLoad_SingleModuleNoDeps(t *testing.T) {
 }
 
 func TestLoad_ChainDeps(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
+	moduleFS := setupModuleFS(t, "testdata/load")
 	ctx := context.Background()
 	main := module.Version{Path: "towner/mainmod", Version: "1.0.0"}
 
-	modules, err := Load(ctx, main, Options{FormulaStore: store})
+	modules, err := Load(ctx, main, Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
@@ -419,9 +431,9 @@ func TestLoad_ChainDeps(t *testing.T) {
 }
 
 func TestLoad_DependencyInfo(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
+	moduleFS := setupModuleFS(t, "testdata/load")
 	main := module.Version{Path: "towner/standalone", Version: "1.0.0"}
-	modules, err := Load(context.Background(), main, Options{FormulaStore: store})
+	modules, err := Load(context.Background(), main, Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -434,12 +446,12 @@ func TestLoad_DependencyInfo(t *testing.T) {
 }
 
 func TestLoad_InjectsTargetBeforeFilterAndOnRequire(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
+	moduleFS := setupModuleFS(t, "testdata/load")
 	ctx := context.Background()
 	main := module.Version{Path: "towner/targetreq", Version: "1.0.0"}
 
 	mods, err := Load(ctx, main, Options{
-		FormulaStore: store,
+		ModuleFS: moduleFS,
 		Matrix: classfile.Matrix{
 			Require: map[string][]string{"os": {"linux"}},
 		},
@@ -468,8 +480,8 @@ func TestLoad_InjectsTargetBeforeFilterAndOnRequire(t *testing.T) {
 }
 
 func TestFormulaContext_AtInjectsMatrix(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
-	formulaCtx := newFormulaContext(store.ModuleFS, classfile.Matrix{
+	moduleFS := setupModuleFS(t, "testdata/load")
+	formulaCtx := newFormulaContext(moduleFS, classfile.Matrix{
 		Require: map[string][]string{"os": {"linux"}},
 	})
 
@@ -495,12 +507,12 @@ func TestFormulaContext_AtInjectsMatrix(t *testing.T) {
 }
 
 func TestFormulaContext_AtInjectsSelectedMatrix(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
+	moduleFS := setupModuleFS(t, "testdata/load")
 	matrix := classfile.Matrix{
 		Require: map[string][]string{"os": {"linux"}},
 		Options: map[string][]string{"ssl": {"securetransport"}},
 	}
-	formulaCtx := newFormulaContext(store.ModuleFS, matrix)
+	formulaCtx := newFormulaContext(moduleFS, matrix)
 	mod, err := formulaCtx.moduleOf(context.Background(), "towner/targetreq")
 	if err != nil {
 		t.Fatal(err)
@@ -555,12 +567,12 @@ func TestConvertToModulesDoesNotLoadFormulas(t *testing.T) {
 }
 
 func TestLoad_FilterRejectsSelectedMatrix(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
+	moduleFS := setupModuleFS(t, "testdata/load")
 	ctx := context.Background()
 	main := module.Version{Path: "towner/targetreq", Version: "1.0.0"}
 
 	_, err := Load(ctx, main, Options{
-		FormulaStore: store,
+		ModuleFS: moduleFS,
 		Matrix: classfile.Matrix{
 			Require: map[string][]string{"os": {"linux"}},
 			Options: map[string][]string{"ssl": {"securetransport"}},
@@ -575,12 +587,12 @@ func TestLoad_FilterRejectsSelectedMatrix(t *testing.T) {
 }
 
 func TestLoad_ErrorNoFormulaForVersion(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
+	moduleFS := setupModuleFS(t, "testdata/load")
 	ctx := context.Background()
 	// Version 0.1.0 is lower than all fromVer values (1.0.0)
 	main := module.Version{Path: "towner/standalone", Version: "0.1.0"}
 
-	_, err := Load(ctx, main, Options{FormulaStore: store})
+	_, err := Load(ctx, main, Options{ModuleFS: moduleFS})
 	if err == nil {
 		t.Error("expected error for version lower than all fromVer")
 	}
@@ -608,16 +620,16 @@ func TestFormulaContextReloadsSource(t *testing.T) {
 }
 
 func TestLoad_RepeatResolution(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
+	moduleFS := setupModuleFS(t, "testdata/load")
 	ctx := context.Background()
 	main := module.Version{Path: "towner/mainmod", Version: "1.0.0"}
 
 	// Separate resolutions must produce the same module versions.
-	modules1, err := Load(ctx, main, Options{FormulaStore: store})
+	modules1, err := Load(ctx, main, Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("first Load failed: %v", err)
 	}
-	modules2, err := Load(ctx, main, Options{FormulaStore: store})
+	modules2, err := Load(ctx, main, Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("second Load failed: %v", err)
 	}
@@ -635,7 +647,7 @@ func TestLoad_RepeatResolution(t *testing.T) {
 }
 
 func TestLoad_DiamondDeps(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
+	moduleFS := setupModuleFS(t, "testdata/load")
 	ctx := context.Background()
 	// diamond depends on depmod@1.0.0 and altdep@1.0.0
 	// depmod@1.0.0 depends on leafmod@1.0.0
@@ -643,7 +655,7 @@ func TestLoad_DiamondDeps(t *testing.T) {
 	// MVS should select leafmod@2.0.0 (max of 1.0.0 and 2.0.0)
 	main := module.Version{Path: "towner/diamond", Version: "1.0.0"}
 
-	modules, err := Load(ctx, main, Options{FormulaStore: store})
+	modules, err := Load(ctx, main, Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
@@ -696,7 +708,7 @@ func TestLoad_DiamondDeps(t *testing.T) {
 }
 
 func TestLoad_DeepDiamondDeps_ResolvedSubgraph(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
+	moduleFS := setupModuleFS(t, "testdata/load")
 	ctx := context.Background()
 
 	// deepmain depends on deepb@1.0.0 and deepd@1.0.0.
@@ -705,7 +717,7 @@ func TestLoad_DeepDiamondDeps_ResolvedSubgraph(t *testing.T) {
 	// MVS should select deepc@1.1.0 and deepe@1.3.0.
 	main := module.Version{Path: "towner/deepmain", Version: "1.0.0"}
 
-	modules, err := Load(ctx, main, Options{FormulaStore: store})
+	modules, err := Load(ctx, main, Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
@@ -756,12 +768,12 @@ func TestLoad_DeepDiamondDeps_ResolvedSubgraph(t *testing.T) {
 }
 
 func TestLoad_ErrorDepFormulaNotFound(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
+	moduleFS := setupModuleFS(t, "testdata/load")
 	ctx := context.Background()
 	// depbad depends on baddep@1.0.0, but baddep has no formula files
 	main := module.Version{Path: "towner/depbad", Version: "1.0.0"}
 
-	_, err := Load(ctx, main, Options{FormulaStore: store})
+	_, err := Load(ctx, main, Options{ModuleFS: moduleFS})
 	if err == nil {
 		t.Error("expected error when dependency has no formula")
 	}
@@ -789,7 +801,7 @@ func TestLoad_ErrorModuleOfFails(t *testing.T) {
 	if err := os.CopyFS(tmpDir, os.DirFS("testdata/load")); err != nil {
 		t.Fatalf("failed to copy testdata: %v", err)
 	}
-	store := repo.New(tmpDir, &failingSyncRepo{
+	moduleFS := testModuleFS(tmpDir, &failingSyncRepo{
 		failPaths: map[string]bool{"towner/baddep": true},
 	})
 	ctx := context.Background()
@@ -797,20 +809,20 @@ func TestLoad_ErrorModuleOfFails(t *testing.T) {
 	// depbad depends on baddep@1.0.0, Sync for baddep will fail
 	main := module.Version{Path: "towner/depbad", Version: "1.0.0"}
 
-	_, err := Load(ctx, main, Options{FormulaStore: store})
+	_, err := Load(ctx, main, Options{ModuleFS: moduleFS})
 	if err == nil {
 		t.Error("expected error when dependency module sync fails")
 	}
 }
 
 func TestLoad_ErrorResolveDepsMainModule(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
+	moduleFS := setupModuleFS(t, "testdata/load")
 	ctx := context.Background()
 	// brokenver has a valid formula but broken versions.json,
 	// so resolveDeps will fail for the main module
 	main := module.Version{Path: "towner/brokenver", Version: "1.0.0"}
 
-	_, err := Load(ctx, main, Options{FormulaStore: store})
+	_, err := Load(ctx, main, Options{ModuleFS: moduleFS})
 	if err == nil {
 		t.Error("expected error when main module has broken versions.json")
 	}
@@ -819,14 +831,14 @@ func TestLoad_ErrorResolveDepsMainModule(t *testing.T) {
 func TestLoad_ErrorMainModuleNotFound(t *testing.T) {
 	// Use a custom VCS repo that fails for the main module itself
 	tmpDir := t.TempDir()
-	store := repo.New(tmpDir, &failingSyncRepo{
+	moduleFS := testModuleFS(tmpDir, &failingSyncRepo{
 		failPaths: map[string]bool{"towner/nonexistent": true},
 	})
 	ctx := context.Background()
 
 	main := module.Version{Path: "towner/nonexistent", Version: "1.0.0"}
 
-	_, err := Load(ctx, main, Options{FormulaStore: store})
+	_, err := Load(ctx, main, Options{ModuleFS: moduleFS})
 	if err == nil {
 		t.Error("expected error when main module sync fails")
 	}
@@ -851,7 +863,7 @@ func TestIntegration_LoadCMakeListsDeps(t *testing.T) {
 		t.Fatalf("failed to create vcs.Repo: %v", err)
 	}
 
-	store := repo.New(tmpDir, &pinnedRepo{Repo: vcsRepo, ref: formulaRef})
+	moduleFS := testModuleFS(tmpDir, &pinnedRepo{Repo: vcsRepo, ref: formulaRef})
 	ctx := context.Background()
 
 	// Load MeteorsLiu/cmaketest@1.0.0 whose OnRequire reads CMakeLists.txt
@@ -859,7 +871,7 @@ func TestIntegration_LoadCMakeListsDeps(t *testing.T) {
 	// and maps it to towner/testdep with version resolved from versions.json.
 	main := module.Version{Path: "MeteorsLiu/cmaketest", Version: "1.0.0"}
 
-	modules, err := Load(ctx, main, Options{FormulaStore: store})
+	modules, err := Load(ctx, main, Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
@@ -909,13 +921,13 @@ func TestIntegration_LoadFromRealRepo_Zlib(t *testing.T) {
 		t.Fatalf("failed to create vcs.Repo: %v", err)
 	}
 
-	store := repo.New(tmpDir, vcsRepo)
+	moduleFS := testModuleFS(tmpDir, vcsRepo)
 	ctx := context.Background()
 
 	// Load madler/zlib (no OnRequire deps, no transitive deps)
 	main := module.Version{Path: "madler/zlib", Version: "1.3.1"}
 
-	modules, err := Load(ctx, main, Options{FormulaStore: store})
+	modules, err := Load(ctx, main, Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
@@ -949,13 +961,13 @@ func TestIntegration_LoadWithDeps_Libpng(t *testing.T) {
 		t.Fatalf("failed to create vcs.Repo: %v", err)
 	}
 
-	store := repo.New(tmpDir, vcsRepo)
+	moduleFS := testModuleFS(tmpDir, vcsRepo)
 	ctx := context.Background()
 
 	// Load pnggroup/libpng which depends on madler/zlib via OnRequire
 	main := module.Version{Path: "pnggroup/libpng", Version: "1.6.44"}
 
-	modules, err := Load(ctx, main, Options{FormulaStore: store})
+	modules, err := Load(ctx, main, Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
@@ -1036,13 +1048,13 @@ func TestIntegration_LoadWithEmptyVersion(t *testing.T) {
 		t.Fatalf("failed to create vcs.Repo: %v", err)
 	}
 
-	store := repo.New(tmpDir, vcsRepo)
+	moduleFS := testModuleFS(tmpDir, vcsRepo)
 	ctx := context.Background()
 
 	// Load with empty version - should resolve to latest
 	main := module.Version{Path: "madler/zlib", Version: ""}
 
-	modules, err := Load(ctx, main, Options{FormulaStore: store})
+	modules, err := Load(ctx, main, Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("Load with empty version failed: %v", err)
 	}
@@ -1087,8 +1099,8 @@ func TestIntegration_LoadTaglessRepositoryAtHead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create formula repo failed: %v", err)
 	}
-	store := repo.New(t.TempDir(), &pinnedRepo{Repo: formulaRepo, ref: formulaRef})
-	modules, err := Load(ctx, module.Version{Path: "rxi/log.c"}, Options{FormulaStore: store})
+	moduleFS := testModuleFS(t.TempDir(), &pinnedRepo{Repo: formulaRepo, ref: formulaRef})
+	modules, err := Load(ctx, module.Version{Path: "rxi/log.c"}, Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("Load tagless repository failed: %v", err)
 	}

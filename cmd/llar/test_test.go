@@ -1,4 +1,4 @@
-package internal
+package main
 
 import (
 	"bytes"
@@ -8,8 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-
-	"github.com/goplus/llar/x/formula/repo"
 )
 
 // runTestCmd mirrors runMakeCmd for the `llar test` subcommand. It executes
@@ -68,32 +66,29 @@ func TestTest_InvalidDotSyntax(t *testing.T) {
 	}
 }
 
-// TestTest_RemoteStoreError covers the newRemoteStore error branch: when
+// TestTest_RemoteStoreError covers the newFormulaSource error branch: when
 // remote store construction fails the command must surface that error
 // verbatim rather than continuing with a nil store.
 func TestTest_RemoteStoreError(t *testing.T) {
-	orig := newRemoteStore
-	newRemoteStore = func() (repo.Store, error) {
+	orig := newFormulaSource
+	newFormulaSource = func() (*formulaSource, error) {
 		return nil, fmt.Errorf("mock store creation failed")
 	}
-	defer func() { newRemoteStore = orig }()
+	defer func() { newFormulaSource = orig }()
 
 	_, err := runTestCmd(t, "owner/repo@v1.0.0")
 	if err == nil {
-		t.Fatal("expected error when newRemoteStore fails")
+		t.Fatal("expected error when newFormulaSource fails")
 	}
 	if got := err.Error(); got != "mock store creation failed" {
 		t.Errorf("error = %q, want %q", got, "mock store creation failed")
 	}
 }
 
-// TestTestLocal_DotPattern exercises the local branch end-to-end: module
-// resolution via modlocal + overlay store succeeds, but the actual build
-// fails at git sync because the overlay has no real upstream. This verifies
-// runTest wires the local code path, without requiring network.
+// "./@1.0.0" must resolve to test/liba before the source checkout fails.
 func TestTestLocal_DotPattern(t *testing.T) {
 	formulaDir := setupLocalFormulas(t)
-	withMockRemoteStore(t, repo.New(formulaDir, &noopVCSRepo{}))
+	withMockFormulaSource(t, &formulaSource{dir: formulaDir, repo: &noopVCSRepo{}})
 
 	origDir, _ := os.Getwd()
 	os.Chdir(filepath.Join(formulaDir, "test", "liba"))
@@ -110,12 +105,10 @@ func TestTestLocal_DotPattern(t *testing.T) {
 	}
 }
 
-// TestTestLocal_NotFound covers the modlocal.Resolve error branch: when the
-// local pattern does not point to any formula, Resolve surfaces a parse
-// error that must propagate up through runTest.
+// A missing local versions.json must surface through llar test.
 func TestTestLocal_NotFound(t *testing.T) {
 	formulaDir := setupLocalFormulas(t)
-	withMockRemoteStore(t, repo.New(formulaDir, &noopVCSRepo{}))
+	withMockFormulaSource(t, &formulaSource{dir: formulaDir, repo: &noopVCSRepo{}})
 
 	origDir, _ := os.Getwd()
 	os.Chdir(formulaDir)
