@@ -10,7 +10,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"maps"
 	"mime"
 	"net/http"
@@ -30,10 +29,9 @@ type Client struct {
 	ArtifactBaseURL string // Direct downloads, optionally under a path prefix.
 }
 
-// Options configures Build. Progress optionally receives a copy of progress messages.
+// Options configures Build.
 type Options struct {
-	Matrix   Matrix
-	Progress io.Writer
+	Matrix Matrix
 }
 
 // Artifact identifies a published archive for a resolved module version.
@@ -251,15 +249,10 @@ func (s *Stream) run(req *http.Request, opts Options) error {
 	if err != nil || mediaType != "application/x-cmdjsonl" {
 		return fmt.Errorf("llard returned content type %q, want application/x-cmdjsonl", resp.Header.Get("Content-Type"))
 	}
-	progress := opts.Progress
-	if progress == nil {
-		progress = io.Discard
-	}
 
 	var responseErrs []error
 	var parser cmdjsonl.Parser
 	if err := parser.HandleFunc("info", func(message string) error {
-		fmt.Fprintln(progress, message)
 		return s.send(ctx, Event{Info: message})
 	}); err != nil {
 		return err

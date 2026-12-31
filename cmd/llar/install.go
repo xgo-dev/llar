@@ -50,7 +50,7 @@ func runInstall(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	var progress io.Writer = io.Discard
+	var progress io.Writer
 	if installVerbose {
 		progress = cmd.ErrOrStderr()
 	}
@@ -85,10 +85,15 @@ func install(ctx context.Context, progress io.Writer, serviceURL, arg string, ma
 		return moduleOutputResult{}, err
 	}
 	client := remote.Client{ServiceURL: serviceURL}
-	artifacts, err := client.Build(ctx, module.Version{Path: modPath, Version: version}, remote.Options{
-		Matrix:   target,
-		Progress: progress,
-	}).Wait()
+	stream := client.Build(ctx, module.Version{Path: modPath, Version: version}, remote.Options{Matrix: target})
+	if progress != nil {
+		for event := range stream.Event(ctx) {
+			if event.Artifact == nil && event.Err == nil {
+				fmt.Fprintln(progress, event.Info)
+			}
+		}
+	}
+	artifacts, err := stream.Wait()
 	if err != nil {
 		return moduleOutputResult{}, err
 	}
