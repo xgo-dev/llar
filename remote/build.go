@@ -34,7 +34,21 @@ type Options struct {
 	Matrix Matrix
 }
 
+// Event is an Info, Artifact, or Failure reported by a build.
+type Event interface {
+	isEvent()
+}
+
+// Info is a build progress message.
+type Info string
+
+// Failure reports an error from the build service or client.
+type Failure struct {
+	Err error
+}
+
 // Artifact identifies a published archive for a resolved module version.
+// Treat Matrix.Options as read-only. Subscribers and Wait share the same map.
 type Artifact struct {
 	Module module.Version
 	Matrix Matrix
@@ -43,23 +57,14 @@ type Artifact struct {
 	url string
 }
 
-// Each subscriber can edit its artifact (e.g. shared=OFF) independently of Wait.
-func (a Artifact) clone() Artifact {
-	a.Matrix.Options = maps.Clone(a.Matrix.Options)
-	return a
-}
+func (Info) isEvent()     {}
+func (Artifact) isEvent() {}
+func (Failure) isEvent()  {}
 
 type artifactMessage struct {
 	ID   string `json:"id"`
 	Type string `json:"type"`
 	URL  string `json:"url"`
-}
-
-// Event carries one progress message, published artifact, or error.
-type Event struct {
-	Info     string
-	Artifact *Artifact
-	Err      error
 }
 
 const eventCapacity = 64
@@ -110,10 +115,6 @@ func (s *Stream) Event(ctx context.Context) <-chan Event {
 			next++
 			s.mu.Unlock()
 
-			if event.Artifact != nil {
-				artifact := event.Artifact.clone()
-				event.Artifact = &artifact
-			}
 			select {
 			case out <- event:
 			case <-ctx.Done():
@@ -148,7 +149,7 @@ func (c *Client) Build(ctx context.Context, mod module.Version, opts Options) *S
 			// Service errors were already sent individually, e.g. two failed dependencies.
 			if s.err == nil {
 				s.err = err
-				s.send(ctx, Event{Err: err})
+				s.send(ctx, Failure{Err: err})
 			}
 		}
 	}()
@@ -253,14 +254,14 @@ func (s *Stream) run(req *http.Request, opts Options) error {
 	var responseErrs []error
 	var parser cmdjsonl.Parser
 	if err := parser.HandleFunc("info", func(message string) error {
-		return s.send(ctx, Event{Info: message})
+		return s.send(ctx, Info(message))
 	}); err != nil {
 		return err
 	}
 	if err := parser.HandleFunc("error", func(message string) error {
 		err := fmt.Errorf("llard: %s", message)
 		responseErrs = append(responseErrs, err)
-		return s.send(ctx, Event{Err: err})
+		return s.send(ctx, Failure{Err: err})
 	}); err != nil {
 		return err
 	}
@@ -272,8 +273,8 @@ func (s *Stream) run(req *http.Request, opts Options) error {
 		if err != nil {
 			return err
 		}
-		s.artifacts = append(s.artifacts, artifact.clone())
-		return s.send(ctx, Event{Artifact: &artifact})
+		s.artifacts = append(s.artifacts, artifact)
+		return s.send(ctx, artifact)
 	}); err != nil {
 		return err
 	}
