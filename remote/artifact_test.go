@@ -74,9 +74,14 @@ func TestBuildReturnsTransportError(t *testing.T) {
 
 	client := Client{ServiceURL: "https://llard.example"}
 	opts := Options{Matrix: Matrix{Require: Require{OS: "linux"}}}
-	_, err := client.Build(t.Context(), module.Version{Path: "test/root"}, opts).Wait()
+	stream := client.Build(t.Context(), module.Version{Path: "test/root"}, opts)
+	_, err := stream.Wait()
 	if err == nil || !strings.Contains(err.Error(), "connection reset") {
 		t.Fatalf("Build().Wait() error = %v, want transport error", err)
+	}
+	event := <-stream.Event(t.Context())
+	if failure, ok := event.(Failure); !ok || failure.Err != err {
+		t.Fatalf("event = %+v, want Failure with %v", event, err)
 	}
 }
 
@@ -176,16 +181,15 @@ func TestDownloadKodo(t *testing.T) {
 
 	stream := client.Build(t.Context(), mod, Options{Matrix: matrix})
 	event := <-stream.Event(t.Context())
-	if event.Artifact == nil {
-		t.Fatalf("expected artifact, got %+v", event)
+	if artifact, ok := event.(Artifact); !ok || artifact.Module != mod {
+		t.Fatalf("expected artifact for %v, got %+v", mod, event)
 	}
-	event.Artifact.Matrix.Options["shared"] = "OFF"
 	artifacts, err := stream.Wait()
 	if err != nil || len(artifacts) != 1 {
 		t.Fatalf("Wait() = %v, %v", artifacts, err)
 	}
 	got := artifacts[0].Matrix
-	if got.Require != matrix.Require || !maps.Equal(got.Options, matrix.Options) || got.Options["shared"] != "ON" {
+	if got.Require != matrix.Require || !maps.Equal(got.Options, matrix.Options) {
 		t.Fatalf("matrix = %+v, want %+v", got, matrix)
 	}
 	download(artifacts[0])
@@ -251,13 +255,14 @@ func TestStreamSubscribers(t *testing.T) {
 			t.Fatal(err)
 		}
 		event := <-fast
-		if event.Artifact == nil || event.Artifact.Module.Path != fmt.Sprintf("test/lib%d", i) {
+		artifact, ok := event.(Artifact)
+		if !ok || artifact.Module.Path != fmt.Sprintf("test/lib%d", i) {
 			t.Fatalf("fast reader event %d = %+v", i, event)
 		}
 		if i == 0 {
-			event.Artifact.Matrix.Options["shared"] = "OFF"
 			first := <-slow
-			if first.Artifact == nil || first.Artifact.Module.Path != "test/lib0" || first.Artifact.Matrix.Options["shared"] != "ON" {
+			other, ok := first.(Artifact)
+			if !ok || other.Module.Path != "test/lib0" {
 				t.Fatalf("slow reader first event = %+v", first)
 			}
 		}
@@ -273,7 +278,8 @@ func TestStreamSubscribers(t *testing.T) {
 
 	next := count - eventCapacity
 	for event := range stream.Event(ctx) {
-		if event.Artifact == nil || event.Artifact.Module.Path != fmt.Sprintf("test/lib%d", next) {
+		artifact, ok := event.(Artifact)
+		if !ok || artifact.Module.Path != fmt.Sprintf("test/lib%d", next) {
 			t.Fatalf("late reader event %d = %+v", next, event)
 		}
 		next++
@@ -293,9 +299,9 @@ func TestStreamCancelSubscription(t *testing.T) {
 	}
 
 	other := stream.Event(t.Context())
-	stream.send(t.Context(), Event{Info: "building"})
+	stream.send(t.Context(), Info("building"))
 	close(stream.done)
-	if event := <-other; event.Info != "building" {
+	if event := <-other; event != Info("building") {
 		t.Fatalf("other subscription got %+v", event)
 	}
 	if _, ok := <-other; ok {

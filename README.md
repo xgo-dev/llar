@@ -9,7 +9,7 @@
 [![Test](https://github.com/goplus/llar/actions/workflows/go.yml/badge.svg)](https://github.com/goplus/llar/actions/workflows/go.yml)
 [![codecov](https://codecov.io/gh/goplus/llar/branch/main/graph/badge.svg)](https://codecov.io/gh/goplus/llar)
 [![GoDoc](https://pkg.go.dev/badge/github.com/xgo-dev/llar.svg)](https://pkg.go.dev/github.com/xgo-dev/llar)
-[![Go Reference](https://pkg.go.dev/badge/github.com/goplus/llar.svg)](https://pkg.go.dev/github.com/goplus/llar@v0.3.6-0.20261231122036-65fdae1dd268) (`dev`)
+[![Go Reference](https://pkg.go.dev/badge/github.com/goplus/llar/x/modules.svg)](https://pkg.go.dev/github.com/goplus/llar/x/modules) (`x/modules`)
 [![XGo](https://img.shields.io/badge/project-XGo-blue.svg)](https://github.com/goplus/xgo)
 
 LLAR is a cloud-based multi-language package manager built with [XGo](https://github.com/goplus/xgo). It resolves dependencies, downloads source code, and builds libraries from source using declarative formulas.

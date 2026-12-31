@@ -88,8 +88,8 @@ func install(ctx context.Context, progress io.Writer, serviceURL, arg string, ma
 	stream := client.Build(ctx, module.Version{Path: modPath, Version: version}, remote.Options{Matrix: target})
 	if progress != nil {
 		for event := range stream.Event(ctx) {
-			if event.Artifact == nil && event.Err == nil {
-				fmt.Fprintln(progress, event.Info)
+			if info, ok := event.(remote.Info); ok {
+				fmt.Fprintln(progress, info)
 			}
 		}
 	}
