@@ -45,6 +45,10 @@ type Module struct {
 	Path    string
 	Version string
 
+	// RepoPath identifies the upstream repository used to resolve this version,
+	// e.g. "github.com/madler/zlib". Builds use the same repository.
+	RepoPath string
+
 	// FS is rooted at the selected formula's directory, including its resources.
 	FS fs.FS
 
@@ -109,39 +113,49 @@ func (c *formulaContext) moduleOf(ctx context.Context, modPath string) (*formula
 		return nil, err
 	}
 	// TODO(MeteorsLiu): Support different code host sites.
-	repo, err := vcs.NewRepo(fmt.Sprintf("github.com/%s", modPath))
+	repoPath := "github.com/" + modPath
+	repo, err := vcs.NewRepo(repoPath)
 	if err != nil {
 		return nil, err
 	}
-	return newFormulaModule(fs, modPath, c.matrix, repo), nil
+	m := newFormulaModule(fs, modPath, c.matrix, repo)
+	m.repoPath = repoPath
+	return m, nil
 }
 
-// loadDeps returns the dependencies and selected formula directory for a version.
-func (c *formulaContext) loadDeps(ctx context.Context, mod module.Version) ([]module.Version, fs.FS, error) {
+type moduleSource struct {
+	fs       fs.FS
+	repoPath string
+}
+
+// loadDeps returns the dependencies and source information for a version.
+func (c *formulaContext) loadDeps(ctx context.Context, mod module.Version) ([]module.Version, moduleSource, error) {
 	thisMod, err := c.moduleOf(ctx, mod.Path)
 	if err != nil {
-		return nil, nil, err
+		return nil, moduleSource{}, err
 	}
 	f, err := thisMod.at(mod.Version)
 	if err != nil {
-		return nil, nil, err
+		return nil, moduleSource{}, err
 	}
 	deps, err := resolveDeps(mod, thisMod.fsys.(fs.ReadFileFS), f, thisMod.repo)
 	if err != nil {
-		return nil, nil, err
+		return nil, moduleSource{}, err
 	}
-	return deps, f.FS, nil
+	return deps, moduleSource{fs: f.FS, repoPath: thisMod.repoPath}, nil
 }
 
-// convertToModules constructs records using formula directories captured during resolution.
-func (*formulaContext) convertToModules(modList []module.Version, sources map[module.Version]fs.FS) []*Module {
+// convertToModules constructs records using sources captured during resolution.
+func (*formulaContext) convertToModules(modList []module.Version, sources map[module.Version]moduleSource) []*Module {
 	var modules []*Module
 
 	for _, mod := range modList {
+		source := sources[mod]
 		module := &Module{
-			Path:    mod.Path,
-			Version: mod.Version,
-			FS:      sources[mod],
+			Path:     mod.Path,
+			Version:  mod.Version,
+			RepoPath: source.repoPath,
+			FS:       source.fs,
 		}
 		modules = append(modules, module)
 	}
@@ -196,7 +210,9 @@ func Load(ctx context.Context, main module.Version, opts Options) ([]*Module, er
 
 	var graphMu sync.Mutex
 	graph := mvs.NewGraph(cmp, mainDeps)
-	sources := map[module.Version]fs.FS{main: mainFormula.FS}
+	sources := map[module.Version]moduleSource{
+		main: {fs: mainFormula.FS, repoPath: mainMod.repoPath},
+	}
 
 	onLoad := func(mod module.Version) ([]module.Version, error) {
 		deps, source, err := context.loadDeps(ctx, mod)

@@ -70,6 +70,9 @@ func TestLoadDependencyFormulaFS(t *testing.T) {
 	}
 	for _, mod := range mods {
 		for _, entry := range append([]*Module{mod}, mod.Deps...) {
+			if want := "github.com/" + entry.Path; entry.RepoPath != want {
+				t.Fatalf("%s@%s RepoPath = %q, want %q", entry.Path, entry.Version, entry.RepoPath, want)
+			}
 			if entry.FS == nil {
 				t.Fatalf("missing formula FS for %s@%s", entry.Path, entry.Version)
 			}

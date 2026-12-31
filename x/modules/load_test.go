@@ -532,9 +532,9 @@ func TestConvertToModulesDoesNotLoadFormulas(t *testing.T) {
 		{Path: "towner/mainmod", Version: "1.0.0"},
 		{Path: "towner/leafmod", Version: "2.0.0"},
 	}
-	sources := map[module.Version]fs.FS{
-		versions[0]: os.DirFS("testdata/load/towner/mainmod/1.0.0"),
-		versions[1]: os.DirFS("testdata/load/towner/leafmod/2.0.0"),
+	sources := map[module.Version]moduleSource{
+		versions[0]: {fs: os.DirFS("testdata/load/towner/mainmod/1.0.0"), repoPath: "github.com/upstream/mainmod"},
+		versions[1]: {fs: os.DirFS("testdata/load/towner/leafmod/2.0.0"), repoPath: "github.com/upstream/leafmod"},
 	}
 	mods := formulaCtx.convertToModules(versions, sources)
 	if len(mods) != len(versions) {
@@ -544,8 +544,12 @@ func TestConvertToModulesDoesNotLoadFormulas(t *testing.T) {
 		if mod.Path != versions[i].Path || mod.Version != versions[i].Version || len(mod.Deps) != 0 {
 			t.Errorf("record %d = %+v, want %+v without edges", i, mod, versions[i])
 		}
-		if mod.FS != sources[versions[i]] {
+		source := sources[versions[i]]
+		if mod.FS != source.fs {
 			t.Errorf("record %d did not retain its selected formula directory", i)
+		}
+		if mod.RepoPath != source.repoPath {
+			t.Errorf("record %d RepoPath = %q, want %q", i, mod.RepoPath, source.repoPath)
 		}
 	}
 }
