@@ -185,7 +185,7 @@ func TestValidateModulePath(t *testing.T) {
 }
 
 func TestLoad_InvalidMainModulePath(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
+	moduleFS := setupModuleFS(t, "testdata/load")
 
 	tests := []struct {
 		name       string
@@ -200,7 +200,7 @@ func TestLoad_InvalidMainModulePath(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, err := Load(context.Background(), module.Version{Path: tt.path, Version: "1.0.0"}, Options{FormulaStore: store})
+			_, err := Load(context.Background(), module.Version{Path: tt.path, Version: "1.0.0"}, Options{ModuleFS: moduleFS})
 			if err == nil {
 				t.Fatalf("Load(%q) expected error", tt.path)
 			}
@@ -253,30 +253,30 @@ func TestResolveDeps_MissingVersionsFile(t *testing.T) {
 }
 
 func TestLoad_EmptyVersion_ComparatorError(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
+	moduleFS := setupModuleFS(t, "testdata/load")
 	main := module.Version{Path: "towner/badcmp", Version: ""}
 
-	_, err := Load(context.Background(), main, Options{FormulaStore: store})
+	_, err := Load(context.Background(), main, Options{ModuleFS: moduleFS})
 	if err == nil {
 		t.Fatal("expected comparator loading error")
 	}
 }
 
 func TestLoad_EmptyVersion_NewRepoError(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
+	moduleFS := setupModuleFS(t, "testdata/load")
 	main := module.Version{Path: "bad", Version: ""}
 
-	_, err := Load(context.Background(), main, Options{FormulaStore: store})
+	_, err := Load(context.Background(), main, Options{ModuleFS: moduleFS})
 	if err == nil {
 		t.Fatal("expected vcs.NewRepo error")
 	}
 }
 
 func TestLoad_EmptyVersion_LatestVersionTagsError(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
+	moduleFS := setupModuleFS(t, "testdata/load")
 	main := module.Version{Path: "llar-nonexistent-owner-20260209/llar-nonexistent-repo-20260209", Version: ""}
 
-	_, err := Load(context.Background(), main, Options{FormulaStore: store})
+	_, err := Load(context.Background(), main, Options{ModuleFS: moduleFS})
 	if err == nil {
 		t.Fatal("expected latestVersion tags error")
 	}
@@ -291,8 +291,8 @@ func TestLoad_EmptyVersion_NoTagsUsesHeadRef(t *testing.T) {
 	}
 	t.Setenv("PATH", fakeGitDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	store := setupTestStore(t, "testdata/load")
-	modules, err := Load(context.Background(), module.Version{Path: "towner/standalone"}, Options{FormulaStore: store})
+	moduleFS := setupModuleFS(t, "testdata/load")
+	modules, err := Load(context.Background(), module.Version{Path: "towner/standalone"}, Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
@@ -324,7 +324,7 @@ func TestResolveDeps_OnRequireMkdirTempError(t *testing.T) {
 }
 
 func TestLoad_NoneDepsComparisonBranches(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
+	moduleFS := setupModuleFS(t, "testdata/load")
 	ctx := context.Background()
 
 	tests := []struct {
@@ -346,7 +346,7 @@ func TestLoad_NoneDepsComparisonBranches(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			mods, err := Load(ctx, tt.main, Options{FormulaStore: store})
+			mods, err := Load(ctx, tt.main, Options{ModuleFS: moduleFS})
 			if err != nil {
 				t.Fatalf("Load failed: %v", err)
 			}

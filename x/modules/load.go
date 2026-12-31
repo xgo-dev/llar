@@ -12,7 +12,6 @@ import (
 	"github.com/goplus/llar/mod/module"
 	"github.com/goplus/llar/mod/versions"
 	"github.com/goplus/llar/x/formula"
-	"github.com/goplus/llar/x/formula/repo"
 	"github.com/goplus/llar/x/internal/mvs"
 	"github.com/goplus/llar/x/vcs"
 
@@ -45,6 +44,10 @@ type Module struct {
 	Path    string
 	Version string
 
+	// RepoPath identifies the upstream repository used to resolve this version,
+	// e.g. "github.com/madler/zlib". Builds use the same repository.
+	RepoPath string
+
 	// FS is rooted at the selected formula's directory, including its resources.
 	FS fs.FS
 
@@ -56,9 +59,11 @@ type Module struct {
 
 // Options contains options for Load.
 type Options struct {
-	// FormulaStore is the store for downloading and caching formulas.
-	FormulaStore repo.Store
-	Matrix       classfile.Matrix
+	// ModuleFS opens the formula directory for a module path, e.g. "madler/zlib".
+	// Load may request different modules concurrently. The returned FS must
+	// implement fs.ReadFileFS and remain usable by the returned modules.
+	ModuleFS func(ctx context.Context, modPath string) (fs.FS, error)
+	Matrix   classfile.Matrix
 }
 
 func latestVersion(ctx context.Context, modPath string, repo vcs.Repo, comparator func(v1, v2 module.Version) int) (version string, err error) {
@@ -103,45 +108,54 @@ func (c *formulaContext) compareModuleVersion(ctx context.Context, p, v1, v2 str
 
 // moduleOf obtains the formula source for the given module path.
 func (c *formulaContext) moduleOf(ctx context.Context, modPath string) (*formulaModule, error) {
-	// ModuleFS always fetches the formula from the latest commit.
 	fs, err := c.moduleFS(ctx, modPath)
 	if err != nil {
 		return nil, err
 	}
 	// TODO(MeteorsLiu): Support different code host sites.
-	repo, err := vcs.NewRepo(fmt.Sprintf("github.com/%s", modPath))
+	repoPath := "github.com/" + modPath
+	repo, err := vcs.NewRepo(repoPath)
 	if err != nil {
 		return nil, err
 	}
-	return newFormulaModule(fs, modPath, c.matrix, repo), nil
+	m := newFormulaModule(fs, modPath, c.matrix, repo)
+	m.repoPath = repoPath
+	return m, nil
 }
 
-// loadDeps returns the dependencies and selected formula directory for a version.
-func (c *formulaContext) loadDeps(ctx context.Context, mod module.Version) ([]module.Version, fs.FS, error) {
+type moduleSource struct {
+	fs       fs.FS
+	repoPath string
+}
+
+// loadDeps returns the dependencies and source information for a version.
+func (c *formulaContext) loadDeps(ctx context.Context, mod module.Version) ([]module.Version, moduleSource, error) {
 	thisMod, err := c.moduleOf(ctx, mod.Path)
 	if err != nil {
-		return nil, nil, err
+		return nil, moduleSource{}, err
 	}
 	f, err := thisMod.at(mod.Version)
 	if err != nil {
-		return nil, nil, err
+		return nil, moduleSource{}, err
 	}
 	deps, err := resolveDeps(mod, thisMod.fsys.(fs.ReadFileFS), f, thisMod.repo)
 	if err != nil {
-		return nil, nil, err
+		return nil, moduleSource{}, err
 	}
-	return deps, f.FS, nil
+	return deps, moduleSource{fs: f.FS, repoPath: thisMod.repoPath}, nil
 }
 
-// convertToModules constructs records using formula directories captured during resolution.
-func (*formulaContext) convertToModules(modList []module.Version, sources map[module.Version]fs.FS) []*Module {
+// convertToModules constructs records using sources captured during resolution.
+func (*formulaContext) convertToModules(modList []module.Version, sources map[module.Version]moduleSource) []*Module {
 	var modules []*Module
 
 	for _, mod := range modList {
+		source := sources[mod]
 		module := &Module{
-			Path:    mod.Path,
-			Version: mod.Version,
-			FS:      sources[mod],
+			Path:     mod.Path,
+			Version:  mod.Version,
+			RepoPath: source.repoPath,
+			FS:       source.fs,
 		}
 		modules = append(modules, module)
 	}
@@ -157,7 +171,7 @@ func Load(ctx context.Context, main module.Version, opts Options) ([]*Module, er
 		return nil, err
 	}
 
-	context := newFormulaContext(opts.FormulaStore.ModuleFS, opts.Matrix)
+	context := newFormulaContext(opts.ModuleFS, opts.Matrix)
 
 	mainMod, err := context.moduleOf(ctx, main.Path)
 	if err != nil {
@@ -196,7 +210,9 @@ func Load(ctx context.Context, main module.Version, opts Options) ([]*Module, er
 
 	var graphMu sync.Mutex
 	graph := mvs.NewGraph(cmp, mainDeps)
-	sources := map[module.Version]fs.FS{main: mainFormula.FS}
+	sources := map[module.Version]moduleSource{
+		main: {fs: mainFormula.FS, repoPath: mainMod.repoPath},
+	}
 
 	onLoad := func(mod module.Version) ([]module.Version, error) {
 		deps, source, err := context.loadDeps(ctx, mod)
@@ -233,10 +249,8 @@ func Load(ctx context.Context, main module.Version, opts Options) ([]*Module, er
 		if mod.Path == main.Path && mod.Version == main.Version {
 			deps = modules[1:]
 		} else {
-			// only direct deps, this is because we don't know how to build
-			// so only keep necessary information to allow build compute the dependencies more flexibly
-			// However, the Deps in `project` must contain all dependencies,
-			// we will resolve all transitive dependencies in the build module.
+			// Keep the declared requirements here (e.g. C@1). Visit and Deps
+			// follow the versions selected by MVS (e.g. C@2).
 			reqs, _ := graph.RequiredBy(module.Version{mod.Path, mod.Version})
 			deps = context.convertToModules(reqs, sources)
 		}

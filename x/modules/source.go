@@ -26,6 +26,7 @@ type formulaModule struct {
 	fsys       fs.FS
 	modPath    string
 	matrix     classfile.Matrix
+	repoPath   string
 	repo       vcs.Repo
 	comparator func() (func(v1, v2 module.Version) int, error)
 }

@@ -1,9 +1,9 @@
 package main
 
-import (
-	cmd "github.com/goplus/llar/cmd/llar/internal"
-)
+import "log"
 
 func main() {
-	cmd.Execute()
+	if err := rootCmd.Execute(); err != nil {
+		log.Fatal(err)
+	}
 }

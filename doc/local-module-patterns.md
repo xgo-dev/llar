@@ -46,47 +46,12 @@ specify per-module versions.
 
 ## Architecture
 
-Three orthogonal components compose to support this feature:
+`llar make` and `llar test` share the same formula lookup path in `cmd/llar`. The CLI chooses where each module's formulas come from. The loader chooses a formula version and resolves its dependencies.
 
-```
-cmd/llar/internal/make.go          (CLI argument parsing)
-         |
-         |  parseModuleArg(arg) -> (pattern, version, isLocal, err)
-         |
-         v
-modules/modlocal/                  (local module discovery)
-         |
-         |  Resolve(cwd, pattern) -> []Module{Path, Dir}
-         |
-         v
-formula/repo/overlay.go            (store composition)
-         |
-         |  NewOverlayStore(remote, locals) -> Store
-         |
-         v
-modules.Load(ctx, main, Options{FormulaStore: store})
-```
-
-Each component has a single responsibility and communicates through simple
-data (`map[string]string`) or interfaces (`repo.Store`):
-
-- **`parseModuleArg`** — Detects local filesystem patterns (`.`, `..`, `./`,
-  `../`, absolute paths), separates `@version`, validates syntax
-  (rejects `.@version`), returns whether the argument
-  targets local modules. CLI-specific logic, lives in `cmd/llar/internal/`.
-
-- **`modlocal.Resolve`** — Scans the filesystem for `versions.json` files
-  matching the given pattern, reads their `path` field, and returns
-  `(Path, Dir)` pairs. No dependency on `modules` or `repo` packages.
-  Lives in `modules/modlocal/`.
-
-- **`repo.NewOverlayStore`** — Decorates a remote `Store` with local
-  directory overrides. Modules in the locals map are served via `os.DirFS`;
-  all others delegate to the remote store. Implements `repo.Store` interface.
-  Lives in `formula/repo/`.
-
-`modules.Load` is unchanged — it receives a `Store` and does not know whether
-modules come from remote or local sources.
+1. `parseModuleArg` separates the pattern and optional version.
+2. For a local pattern, `source.resolveLocal` reads the module path from `versions.json`, registers the directory under that path, and returns the path to the command.
+3. `runBuild` passes the resulting formula source to `buildModule`, which supplies `source.moduleFS` to `modules.Load`.
+4. As the dependency graph grows, `source.moduleFS` returns the local directory for a matching module path. For other paths it calls `vcs.Repo.Sync` on the shared llarhub checkout and opens the requested module directory.
 
 ## Pattern Resolution Details
 
@@ -98,40 +63,38 @@ directory from `(cwd, pattern)` (absolute patterns stay absolute; relative
 patterns are joined to `cwd`) and reads `targetDir/versions.json`. The `path` field determines
 the module path (which may differ from the directory structure).
 
-## Store Interface
-
-`repo.Store` was extracted from the concrete `Store` struct to an interface:
+## Formula lookup
 
 ```go
-type Store interface {
-    ModuleFS(ctx context.Context, modPath string) (fs.FS, error)
-    LockModule(modPath string) (unlock func(), err error)
+opts := modules.Options{
+    ModuleFS: source.moduleFS,
+    Matrix:   matrix,
 }
+mods, err := modules.Load(ctx, main, opts)
 ```
 
-The original implementation is now `remoteStore` (unexported). Both
-`remoteStore` and `overlayStore` implement `Store`. This change is
-transparent to all existing callers.
+`ModuleFS` takes a context and a module path. The returned filesystem is rooted at the module's formula directory and must implement `fs.ReadFileFS`. Dependency lookups can run concurrently. The CLI serializes Git updates to the shared sparse checkout with `.sync.lock`.
+
+The CLI locks the module paths returned by `modules.Load` in sorted order before calling `Builder.Build`. The locks live under the shared formula directory, so local and remote builds of the same module share a lock. The CLI releases them in reverse order when the build returns or lock acquisition fails. Output formatting and export happen after release.
 
 ## Execution Flow
 
-```
+```text
 llar make ./madler/zlib@v1.3.1
 
 1. parseModuleArg("./madler/zlib@v1.3.1")
    -> pattern="madler/zlib", version="v1.3.1", isLocal=true
 
-2. modlocal.Resolve(cwd, "madler/zlib")
+2. source.resolveLocal("madler/zlib")
    -> reads cwd/madler/zlib/versions.json
-   -> [{Path: "madler/zlib", Dir: "/abs/path/madler/zlib"}]
+   -> registers the directory and returns "madler/zlib"
 
-3. repo.NewOverlayStore(remoteStore, {"madler/zlib": "/abs/path/madler/zlib"})
-   -> overlayStore that serves madler/zlib from local FS
+3. modules.Load(ctx, main, opts)
+   -> reads the local zlib formula
+   -> fetches other modules' formulas from llarhub as needed
 
-4. modules.Load(ctx, {Path: "madler/zlib", Version: "v1.3.1"}, opts)
-   -> formula loaded from local FS via overlay
-   -> dependencies resolved from remote llarhub
-
-5. builder.Build(ctx, mods)
-   -> builds in dependency order as usual
+4. buildWithLocks(ctx, builder, mods, source.lockModule)
+   -> locks the selected module paths in sorted order
+   -> builder.Build(ctx, mods) builds dependencies first
+   -> releases the locks before writing the result
 ```

@@ -5,8 +5,8 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/goplus/llar/internal/execbroker"
 	"github.com/goplus/llar/mod/module"
-	"github.com/goplus/llar/x/internal/execbroker"
 	"github.com/goplus/llar/x/modules"
 )
 
@@ -53,18 +53,18 @@ func TestTargetMiddleware(t *testing.T) {
 }
 
 func TestBuildAppliesTargetToFormulaCommands(t *testing.T) {
-	store := setupTestStore(t)
-	builder := setupBuilder(t, store, matrixForTest("arm64", "linux"))
+	moduleFS := setupModuleFS(t)
+	builder := setupBuilder(t, matrixForTest("arm64", "linux"))
 	target := new(testTarget)
 	builder.target = target
 
 	mods, err := modules.Load(context.Background(), module.Version{Path: "test/targetcmd", Version: "1.0.0"}, modules.Options{
-		FormulaStore: store,
+		ModuleFS: moduleFS,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	results, err := builder.Build(context.Background(), mods)
+	results, err := buildModules(context.Background(), builder, mods, false)
 	if err != nil {
 		t.Fatal(err)
 	}

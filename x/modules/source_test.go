@@ -10,7 +10,6 @@ import (
 	"testing"
 
 	"github.com/goplus/llar/mod/module"
-	"github.com/goplus/llar/x/formula/repo"
 	classfile "github.com/goplus/llar/x/runtime/formula"
 	"github.com/goplus/llar/x/vcs"
 )
@@ -355,11 +354,11 @@ func TestIntegration_RealRepo(t *testing.T) {
 		t.Fatalf("failed to create vcs.Repo: %v", err)
 	}
 
-	store := repo.New(tmpDir, vcsRepo)
+	moduleFS := testModuleFS(tmpDir, vcsRepo)
 
 	// Test madler/zlib module
 	ctx := context.Background()
-	fsys, err := store.ModuleFS(ctx, "madler/zlib")
+	fsys, err := moduleFS(ctx, "madler/zlib")
 	if err != nil {
 		t.Fatalf("ModuleFS() failed: %v", err)
 	}

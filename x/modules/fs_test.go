@@ -11,7 +11,6 @@ import (
 
 	"github.com/goplus/llar/mod/module"
 	"github.com/goplus/llar/x/formula"
-	"github.com/goplus/llar/x/formula/repo"
 	classfile "github.com/goplus/llar/x/runtime/formula"
 )
 
@@ -33,9 +32,9 @@ func TestLoadFormulaFS(t *testing.T) {
 			if err := os.Rename(filepath.Join(moduleDir, "2.0.0"), filepath.Join(moduleDir, "recipe")); err != nil {
 				t.Fatal(err)
 			}
-			store := repo.New(root, &mockVCSRepo{})
+			moduleFS := testModuleFS(root, &mockVCSRepo{})
 			main := module.Version{Path: "towner/leafmod", Version: tt.version}
-			mods, err := Load(context.Background(), main, Options{FormulaStore: store})
+			mods, err := Load(context.Background(), main, Options{ModuleFS: moduleFS})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -63,13 +62,16 @@ func TestLoadFormulaFS(t *testing.T) {
 }
 
 func TestLoadDependencyFormulaFS(t *testing.T) {
-	store := setupTestStore(t, "testdata/load")
-	mods, err := Load(context.Background(), module.Version{Path: "towner/diamond", Version: "1.0.0"}, Options{FormulaStore: store})
+	moduleFS := setupModuleFS(t, "testdata/load")
+	mods, err := Load(context.Background(), module.Version{Path: "towner/diamond", Version: "1.0.0"}, Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, mod := range mods {
 		for _, entry := range append([]*Module{mod}, mod.Deps...) {
+			if want := "github.com/" + entry.Path; entry.RepoPath != want {
+				t.Fatalf("%s@%s RepoPath = %q, want %q", entry.Path, entry.Version, entry.RepoPath, want)
+			}
 			if entry.FS == nil {
 				t.Fatalf("missing formula FS for %s@%s", entry.Path, entry.Version)
 			}
@@ -85,8 +87,8 @@ func TestLoadDependencyFormulaFS(t *testing.T) {
 }
 
 func TestLoadFormulaResources(t *testing.T) {
-	store := setupTestStore(t, "../build/testdata/formulas")
-	mods, err := Load(context.Background(), module.Version{Path: "test/readcfg", Version: "1.0.0"}, Options{FormulaStore: store})
+	moduleFS := setupModuleFS(t, "../build/testdata/formulas")
+	mods, err := Load(context.Background(), module.Version{Path: "test/readcfg", Version: "1.0.0"}, Options{ModuleFS: moduleFS})
 	if err != nil {
 		t.Fatal(err)
 	}
