@@ -9,6 +9,7 @@
 [![Test](https://github.com/goplus/llar/actions/workflows/go.yml/badge.svg)](https://github.com/goplus/llar/actions/workflows/go.yml)
 [![codecov](https://codecov.io/gh/goplus/llar/branch/main/graph/badge.svg)](https://codecov.io/gh/goplus/llar)
 [![GoDoc](https://pkg.go.dev/badge/github.com/xgo-dev/llar.svg)](https://pkg.go.dev/github.com/xgo-dev/llar)
+[![Go Reference](https://pkg.go.dev/badge/github.com/goplus/llar/x/modules.svg)](https://pkg.go.dev/github.com/goplus/llar/x/modules) (`x/modules`)
 [![XGo](https://img.shields.io/badge/project-XGo-blue.svg)](https://github.com/goplus/xgo)
 
 LLAR is a cloud-based multi-language package manager built with [XGo](https://github.com/goplus/xgo). It resolves dependencies, downloads source code, and builds libraries from source using declarative formulas.
@@ -81,6 +82,19 @@ llar make ./madler/zlib@v1.3.1
 | `-v, --verbose` | Enable verbose build output |
 | `-j, --json` | Print the module result as JSON |
 | `-o, --output <path>` | Output path (directory, `.zip`, or `.tar.gz`) |
+
+## Development
+
+The repository has three Go modules. The root module contains shared module data and infrastructure, `x` contains the `build`, `formula`, `modules`, and `runtime` packages, and `cmd` contains the complete CLI. The CLI calls these packages directly; install, make, and test remain commands in one executable.
+
+```bash
+go test -ldflags="-checklinkname=0" ./...
+go -C x test -ldflags="-checklinkname=0" ./...
+go -C cmd test -ldflags="-checklinkname=0" ./...
+go -C cmd run -ldflags="-checklinkname=0" ./llar --help
+```
+
+The submodules currently use local `replace` directives for workspace and CI builds. Standalone module installation requires published dependency versions.
 
 ## How It Works
 
